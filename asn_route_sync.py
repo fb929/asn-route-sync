@@ -23,7 +23,22 @@ Config reference (all keys except `asns` / target credentials are optional):
     min_peers_seeing: 0          # RIPEstat default is 10, which hides
                                  # regionally announced prefixes
     fail_on_empty: false         # true = abort when an ASN announces nothing
-  netbird: { api_url: ..., token: ..., peer_id: ..., threads: 20 }
+  netbird:
+    api_url: ...
+    token: ...
+    peer_id: ...
+    threads: 20                  # used for route creation
+    delete:
+      threads: 1                 # deletion is heavy on the management
+                                 # service, keep it (almost) sequential
+      timeout: 60                # per DELETE request, seconds
+      retry_sleep: 15            # pause between a failed DELETE and the
+                                 # API probe + second attempt, seconds
+      max_deferred: 5            # stop deleting for this run after that
+                                 # many routes had to be deferred
+      pause: 0.5                 # pause after every DELETE, seconds, lets
+                                 # the management service push the update
+                                 # to peers; false = no pause
   route: { groups: [...], metric: 9999, masquerade: true }
   wireguard:
     file: /etc/wireguard/via-amsnl1.txt
@@ -38,6 +53,8 @@ import os
 import socket
 import subprocess
 import sys
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import requests
@@ -51,8 +68,22 @@ RIPE_SOURCE_APP = "sync-ripe-routes"
 NETBIRD_MARKER = "Managed by RIPE sync:"
 NETBIRD_TIMEOUT = 30
 NETBIRD_NETWORK_ID_MAX_LENGTH = 40
+NETBIRD_DELETE_THREADS = 1
+NETBIRD_DELETE_TIMEOUT = 60
+NETBIRD_DELETE_RETRY_SLEEP = 15
+NETBIRD_DELETE_MAX_DEFERRED = 5
+NETBIRD_DELETE_PAUSE = 0.5
 WG_FILE_HEADER = "# Managed by sync-ripe-routes - do not edit by hand"
 DNS_SOURCE = "dns_names"
+
+# outcomes of a single route deletion
+DELETE_DONE = "done"
+DELETE_DEFERRED = "deferred"
+
+# outcomes of the API probe made between two DELETE attempts
+PROBE_ROUTE_PRESENT = "present"
+PROBE_ROUTE_GONE = "gone"
+PROBE_API_UNAVAILABLE = "unavailable"
 
 log = logging.getLogger("sync-ripe-routes")
 
@@ -98,6 +129,24 @@ def section(cfg, name):
     return cfg.get(name) or {}
 
 
+def pause_seconds(value, default, key_name):
+    """
+    Parses an optional pause setting: a number of seconds, false / 0 to
+    disable it, true or a missing key for the default.
+    """
+    if value is None or value is True:
+        return float(default)
+    if value is False:
+        return 0.0
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        raise SyncError(f"config: {key_name} must be a number of seconds or false")
+    if seconds < 0:
+        raise SyncError(f"config: {key_name} must not be negative")
+    return seconds
+
+
 def require(mapping, mapping_name, keys):
     missing = [key for key in keys if mapping.get(key) in (None, "", [])]
     if missing:
@@ -106,15 +155,23 @@ def require(mapping, mapping_name, keys):
 
 
 # helpers {{
-def make_session(pool_size, headers=None):
-    """requests session with a connection pool sized for `pool_size` threads and retries."""
+def make_session(pool_size, headers=None, retries=4):
+    """
+    requests session with a connection pool sized for `pool_size` threads.
+
+    retries > 0 enables transparent urllib3 retries; retries = 0 makes every
+    request a single attempt, for callers that run their own retry logic.
+    """
     session = requests.Session()
     if headers:
         session.headers.update(headers)
-    # retries cover connection errors and 429/5xx for idempotent methods only,
-    # so a POST is never replayed
-    retry = Retry(total=4, backoff_factor=1, status_forcelist=(429, 500, 502, 503, 504))
-    adapter = HTTPAdapter(pool_connections=pool_size, pool_maxsize=pool_size, max_retries=retry)
+    if retries:
+        # retries cover connection errors and 429/5xx for idempotent methods
+        # only, so a POST is never replayed
+        max_retries = Retry(total=retries, backoff_factor=1, status_forcelist=(429, 500, 502, 503, 504))
+    else:
+        max_retries = 0
+    adapter = HTTPAdapter(pool_connections=pool_size, pool_maxsize=pool_size, max_retries=max_retries)
     session.mount("http://", adapter)
     session.mount("https://", adapter)
     return session
@@ -322,10 +379,22 @@ def sync_netbird(cfg, desired, dry_run):
     api_url = nb['api_url'].rstrip('/')
     threads = int(nb.get('threads', 20))
 
-    session = make_session(threads, headers={
+    delete_cfg = section(nb, 'delete')
+    delete_threads = int(delete_cfg.get('threads', NETBIRD_DELETE_THREADS))
+    delete_timeout = float(delete_cfg.get('timeout', NETBIRD_DELETE_TIMEOUT))
+    delete_retry_sleep = float(delete_cfg.get('retry_sleep', NETBIRD_DELETE_RETRY_SLEEP))
+    delete_max_deferred = int(delete_cfg.get('max_deferred', NETBIRD_DELETE_MAX_DEFERRED))
+    delete_pause = pause_seconds(delete_cfg.get('pause'), NETBIRD_DELETE_PAUSE, 'netbird.delete.pause')
+
+    headers = {
         "Authorization": f"Token {nb['token']}",
         "Content-Type": "application/json",
-    })
+    }
+    session = make_session(threads, headers=headers)
+    # DELETE runs its own attempt -> sleep -> probe -> attempt sequence, so
+    # transparent urllib3 retries are switched off for it: otherwise every
+    # "attempt" would silently be up to five requests
+    delete_session = make_session(delete_threads, headers=headers, retries=0)
 
     response = session.get(f"{api_url}/routes", timeout=NETBIRD_TIMEOUT)
     response.raise_for_status()
@@ -382,21 +451,110 @@ def sync_netbird(cfg, desired, dry_run):
             timeout=NETBIRD_TIMEOUT,
         ).raise_for_status()
 
+    # set once the API is considered unusable for deletions in this run;
+    # every deletion that has not started yet is deferred without a request,
+    # so a dead or overloaded API does not cost (timeout + sleep) per route
+    stop_deleting = threading.Event()
+    deferred_lock = threading.Lock()
+    deferred_count = 0
+
+    def try_delete(route_url):
+        """Single DELETE attempt. Returns None on success, the error otherwise."""
+        try:
+            response = delete_session.delete(route_url, timeout=delete_timeout)
+            if response.status_code == 404:
+                # already gone, e.g. an earlier attempt timed out on the
+                # client side but was completed by the server
+                return None
+            response.raise_for_status()
+        except requests.RequestException as e:
+            return e
+        return None
+
+    def probe_route(route_url):
+        """
+        Cheap API availability check: fetches the very route that is about to
+        be deleted. Besides "is the API alive" it also tells whether the
+        failed DELETE actually went through.
+        """
+        try:
+            response = session.get(route_url, timeout=NETBIRD_TIMEOUT)
+        except requests.RequestException as e:
+            log.warning("netbird: API probe failed: %s", e)
+            return PROBE_API_UNAVAILABLE
+        if response.status_code == 404:
+            return PROBE_ROUTE_GONE
+        if response.ok:
+            return PROBE_ROUTE_PRESENT
+        log.warning("netbird: API probe returned HTTP %d", response.status_code)
+        return PROBE_API_UNAVAILABLE
+
+    def defer(prefix, route, why):
+        nonlocal deferred_count
+        log.warning("netbird: deleting route %s (%s) deferred to the next run: %s", prefix, route['id'], why)
+        with deferred_lock:
+            deferred_count += 1
+            if deferred_count >= delete_max_deferred and not stop_deleting.is_set():
+                log.warning("netbird: %d deletions deferred, not deleting anything else in this run",
+                            deferred_count)
+                stop_deleting.set()
+        return DELETE_DEFERRED
+
     def delete_route(item):
         prefix, route, reason = item
+        if stop_deleting.is_set():
+            return DELETE_DEFERRED
         log.info("netbird: deleting %s route %s (%s)", reason, prefix, route['id'])
         if dry_run:
-            return
-        session.delete(f"{api_url}/routes/{route['id']}", timeout=NETBIRD_TIMEOUT).raise_for_status()
+            return DELETE_DONE
+        outcome = delete_with_retry(prefix, route)
+        # no point in pausing once deletions are stopped: whatever is left
+        # in the queue is skipped without touching the API
+        if delete_pause and not stop_deleting.is_set():
+            time.sleep(delete_pause)
+        return outcome
+
+    def delete_with_retry(prefix, route):
+        """DELETE -> sleep -> API probe -> DELETE. Returns DELETE_DONE or DELETE_DEFERRED."""
+        route_url = f"{api_url}/routes/{route['id']}"
+
+        error = try_delete(route_url)
+        if error is None:
+            return DELETE_DONE
+        log.warning("netbird: deleting route %s (%s) failed: %s - retrying in %gs",
+                    prefix, route['id'], error, delete_retry_sleep)
+        time.sleep(delete_retry_sleep)
+
+        if stop_deleting.is_set():
+            # another thread has found the API unusable in the meantime
+            return DELETE_DEFERRED
+        probe = probe_route(route_url)
+        if probe == PROBE_ROUTE_GONE:
+            log.info("netbird: route %s (%s) is already gone, the first DELETE went through", prefix, route['id'])
+            return DELETE_DONE
+        if probe == PROBE_API_UNAVAILABLE:
+            stop_deleting.set()
+            return defer(prefix, route, "API is unavailable")
+
+        error = try_delete(route_url)
+        if error is None:
+            return DELETE_DONE
+        return defer(prefix, route, f"second attempt failed: {error}")
 
     _, create_errors = run_parallel(create_route, to_create, threads)
     for prefix, e in create_errors:
         log.error("netbird: error creating route %s: %s", prefix, e)
 
-    _, delete_errors = run_parallel(delete_route, to_delete, threads)
+    delete_results, delete_errors = run_parallel(delete_route, to_delete, delete_threads)
     for (prefix, route, _), e in delete_errors:
         log.error("netbird: error deleting route %s (%s): %s", prefix, route['id'], e)
+    deferred_total = delete_results.count(DELETE_DEFERRED)
+    if to_delete:
+        log.info("netbird: %d routes deleted, %d deferred to the next run, %d errors",
+                 delete_results.count(DELETE_DONE), deferred_total, len(delete_errors))
 
+    # deferred deletions are not failures: the routes are still there, so the
+    # next run finds them in the diff again and retries on its own
     return len(create_errors) + len(delete_errors)
 # }}
 
