@@ -29,10 +29,21 @@ Only routes owned by the script are ever deleted:
   interface restart come back on the next run; deletions are limited to
   prefixes from the file.
 
-NetBird route deletion is heavy on a self-hosted management service, so it is
-sequential by default and handled as: DELETE -> on failure sleep -> probe the
-API -> DELETE again -> if it still fails, leave the route for the next run.
-Deferred deletions do not make the run fail.
+Route changes are heavy on a self-hosted NetBird management service, so
+creations and deletions follow the same rules (`netbird.changes`): they are
+sequential by default, with a pause after each one, and a failed request is
+handled as: sleep -> probe the API -> second attempt -> if it still fails,
+leave the change for the next run. The probe also tells whether the failed
+request went through after all, so a timed-out creation is not repeated into
+a duplicate. After `max_deferred` deferred changes, or once the probe finds
+the API unavailable, nothing else is changed in that run.
+
+Deferred changes do not make the run fail. A request the API rejects with an
+HTTP 4xx (bad token, invalid group id) is not retried and does fail the run.
+
+With the defaults the first full population is slow: one route per `pause`
+at best. Raise `netbird.changes.threads` or lower `pause` for it if the
+management service can take the load.
 
 ## Requirements
 

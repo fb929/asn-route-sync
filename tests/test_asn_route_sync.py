@@ -9,6 +9,8 @@ import os
 import sys
 import unittest
 
+import requests
+
 from netaddr import IPNetwork, IPSet
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -192,68 +194,95 @@ class RoutePayloadTest(unittest.TestCase):
         self.assertTrue(payload["description"].endswith("for unknown"))
 
 
-class FakeClient:
-    """Scripted NetBird client: per-route queues of DELETE results and probe answers."""
+def http_error(status):
+    response = requests.Response()
+    response.status_code = status
+    return requests.HTTPError(f"HTTP {status}", response=response)
 
-    def __init__(self, delete_results=None, probes=None, routes=None):
+
+class FakeClient:
+    """
+    Scripted NetBird client. `create_results` (by network) and
+    `delete_results` (by route id) are queues of attempt outcomes: None for
+    success or an error; the last entry repeats. `probes` is keyed by network
+    or route id.
+    """
+
+    def __init__(self, create_results=None, delete_results=None, probes=None, routes=None):
+        self.create_results = create_results or {}
         self.delete_results = delete_results or {}
         self.probes = probes or {}
         self.routes = routes or []
+        self.create_calls = []
         self.delete_calls = []
         self.probe_calls = []
-        self.created = []
+
+    @staticmethod
+    def _next(queue):
+        queue = queue or [None]
+        return queue.pop(0) if len(queue) > 1 else queue[0]
 
     def list_routes(self):
         return self.routes
 
-    def create_route(self, payload):
-        self.created.append(payload)
+    def try_create_route(self, payload):
+        self.create_calls.append(payload["network"])
+        return self._next(self.create_results.get(payload["network"]))
 
     def try_delete_route(self, route_id):
         self.delete_calls.append(route_id)
-        queue = self.delete_results.get(route_id) or [None]
-        return queue.pop(0) if len(queue) > 1 else queue[0]
+        return self._next(self.delete_results.get(route_id))
 
     def probe_route(self, route_id):
         self.probe_calls.append(route_id)
         return self.probes.get(route_id, ars.PROBE_ROUTE_PRESENT)
 
+    def probe_network(self, prefix):
+        self.probe_calls.append(prefix)
+        return self.probes.get(prefix, ars.PROBE_ROUTE_GONE)
 
-class RouteDeleterTest(unittest.TestCase):
+
+class RouteChangerTestCase(unittest.TestCase):
     def make(self, client, dry_run=False, **overrides):
         self.sleeps = []
-        cfg = ars.NetbirdDeleteConfig(**overrides)
-        return ars.RouteDeleter(client, cfg, dry_run, sleep=self.sleeps.append)
+        cfg = ars.NetbirdChangesConfig(**overrides)
+        return ars.RouteChanger(client, cfg, dry_run, sleep=self.sleeps.append)
 
     @staticmethod
-    def item(route_id):
+    def deletion(route_id):
         return ("10.9.0.0/24", {"id": route_id}, "obsolete")
 
+    @staticmethod
+    def creation(prefix):
+        return (prefix, {"network": prefix})
+
+
+class RouteChangerDeleteTest(RouteChangerTestCase):
     def test_first_attempt_succeeds(self):
         client = FakeClient()
-        deleter = self.make(client, pause=0.5)
-        self.assertEqual(deleter.delete(self.item("r1")), ars.DELETE_DONE)
+        changer = self.make(client, pause=0.5)
+        self.assertEqual(changer.delete(self.deletion("r1")), ars.CHANGE_DONE)
         self.assertEqual(client.delete_calls, ["r1"])
         self.assertEqual(client.probe_calls, [])
         self.assertEqual(self.sleeps, [0.5])
 
     def test_pause_can_be_disabled(self):
-        deleter = self.make(FakeClient(), pause=0.0)
-        deleter.delete(self.item("r1"))
+        changer = self.make(FakeClient(), pause=0.0)
+        changer.delete(self.deletion("r1"))
         self.assertEqual(self.sleeps, [])
 
     def test_dry_run_touches_nothing(self):
         client = FakeClient()
-        deleter = self.make(client, dry_run=True)
-        self.assertEqual(deleter.delete(self.item("r1")), ars.DELETE_DONE)
+        changer = self.make(client, dry_run=True)
+        self.assertEqual(changer.delete(self.deletion("r1")), ars.CHANGE_DONE)
         self.assertEqual(client.delete_calls, [])
         self.assertEqual(self.sleeps, [])
 
     def test_second_attempt_succeeds(self):
         client = FakeClient(delete_results={"r1": [RuntimeError("timeout"), None]})
-        deleter = self.make(client, retry_sleep=15, pause=0.5)
+        changer = self.make(client, retry_sleep=15, pause=0.5)
         with self.assertLogs(ars.log, level="WARNING"):
-            self.assertEqual(deleter.delete(self.item("r1")), ars.DELETE_DONE)
+            self.assertEqual(changer.delete(self.deletion("r1")), ars.CHANGE_DONE)
         self.assertEqual(client.delete_calls, ["r1", "r1"])
         self.assertEqual(client.probe_calls, ["r1"])
         self.assertEqual(self.sleeps, [15, 0.5])
@@ -261,42 +290,120 @@ class RouteDeleterTest(unittest.TestCase):
     def test_probe_finds_the_route_gone(self):
         client = FakeClient(delete_results={"r1": [RuntimeError("timeout")]},
                             probes={"r1": ars.PROBE_ROUTE_GONE})
-        deleter = self.make(client)
+        changer = self.make(client)
         with self.assertLogs(ars.log, level="WARNING"):
-            self.assertEqual(deleter.delete(self.item("r1")), ars.DELETE_DONE)
+            self.assertEqual(changer.delete(self.deletion("r1")), ars.CHANGE_DONE)
         self.assertEqual(client.delete_calls, ["r1"])
 
-    def test_unavailable_api_stops_all_further_deletions(self):
+    def test_unavailable_api_stops_all_further_changes(self):
         client = FakeClient(delete_results={"r1": [RuntimeError("timeout")]},
                             probes={"r1": ars.PROBE_API_UNAVAILABLE})
-        deleter = self.make(client)
+        changer = self.make(client)
         with self.assertLogs(ars.log, level="WARNING"):
-            self.assertEqual(deleter.delete(self.item("r1")), ars.DELETE_DEFERRED)
+            self.assertEqual(changer.delete(self.deletion("r1")), ars.CHANGE_DEFERRED)
         self.assertEqual(client.delete_calls, ["r1"])
-        # the next route is deferred without a single request or sleep
+        # the next changes are deferred without a single request or sleep
         sleeps_before = list(self.sleeps)
-        self.assertEqual(deleter.delete(self.item("r2")), ars.DELETE_DEFERRED)
+        self.assertEqual(changer.delete(self.deletion("r2")), ars.CHANGE_DEFERRED)
+        self.assertEqual(changer.create(self.creation("10.0.0.0/24")), ars.CHANGE_DEFERRED)
         self.assertEqual(client.delete_calls, ["r1"])
+        self.assertEqual(client.create_calls, [])
         self.assertEqual(self.sleeps, sleeps_before)
 
     def test_second_failure_defers_but_keeps_going(self):
         client = FakeClient(delete_results={"r1": [RuntimeError("500")]})
-        deleter = self.make(client, max_deferred=5)
+        changer = self.make(client, max_deferred=5)
         with self.assertLogs(ars.log, level="WARNING"):
-            self.assertEqual(deleter.delete(self.item("r1")), ars.DELETE_DEFERRED)
+            self.assertEqual(changer.delete(self.deletion("r1")), ars.CHANGE_DEFERRED)
         self.assertEqual(client.delete_calls, ["r1", "r1"])
-        self.assertEqual(deleter.delete(self.item("r2")), ars.DELETE_DONE)
+        self.assertEqual(changer.delete(self.deletion("r2")), ars.CHANGE_DONE)
 
-    def test_max_deferred_stops_the_run(self):
-        failing = {route_id: [RuntimeError("500")] for route_id in ("r1", "r2", "r3")}
-        client = FakeClient(delete_results=failing)
-        deleter = self.make(client, max_deferred=2)
+    def test_server_errors_are_retried(self):
+        client = FakeClient(delete_results={"r1": [http_error(503), None]})
+        changer = self.make(client)
         with self.assertLogs(ars.log, level="WARNING"):
-            self.assertEqual(deleter.delete(self.item("r1")), ars.DELETE_DEFERRED)
-            self.assertEqual(deleter.delete(self.item("r2")), ars.DELETE_DEFERRED)
-        calls_before = list(client.delete_calls)
-        self.assertEqual(deleter.delete(self.item("r3")), ars.DELETE_DEFERRED)
-        self.assertEqual(client.delete_calls, calls_before)
+            self.assertEqual(changer.delete(self.deletion("r1")), ars.CHANGE_DONE)
+
+    def test_rejected_request_is_raised_without_retry(self):
+        client = FakeClient(delete_results={"r1": [http_error(403)]})
+        changer = self.make(client)
+        with self.assertRaises(requests.HTTPError):
+            changer.delete(self.deletion("r1"))
+        self.assertEqual(client.delete_calls, ["r1"])
+        self.assertEqual(client.probe_calls, [])
+        self.assertEqual(self.sleeps, [])
+
+
+class RouteChangerCreateTest(RouteChangerTestCase):
+    def test_first_attempt_succeeds(self):
+        client = FakeClient()
+        changer = self.make(client, pause=0.5)
+        self.assertEqual(changer.create(self.creation("10.0.0.0/24")), ars.CHANGE_DONE)
+        self.assertEqual(client.create_calls, ["10.0.0.0/24"])
+        self.assertEqual(client.probe_calls, [])
+        self.assertEqual(self.sleeps, [0.5])
+
+    def test_dry_run_touches_nothing(self):
+        client = FakeClient()
+        changer = self.make(client, dry_run=True)
+        self.assertEqual(changer.create(self.creation("10.0.0.0/24")), ars.CHANGE_DONE)
+        self.assertEqual(client.create_calls, [])
+        self.assertEqual(self.sleeps, [])
+
+    def test_second_attempt_succeeds(self):
+        client = FakeClient(create_results={"10.0.0.0/24": [RuntimeError("timeout"), None]})
+        changer = self.make(client, retry_sleep=15, pause=0.5)
+        with self.assertLogs(ars.log, level="WARNING"):
+            self.assertEqual(changer.create(self.creation("10.0.0.0/24")), ars.CHANGE_DONE)
+        self.assertEqual(client.create_calls, ["10.0.0.0/24", "10.0.0.0/24"])
+        self.assertEqual(client.probe_calls, ["10.0.0.0/24"])
+        self.assertEqual(self.sleeps, [15, 0.5])
+
+    def test_probe_finds_the_route_created_so_no_duplicate_is_made(self):
+        client = FakeClient(create_results={"10.0.0.0/24": [RuntimeError("timeout")]},
+                            probes={"10.0.0.0/24": ars.PROBE_ROUTE_PRESENT})
+        changer = self.make(client)
+        with self.assertLogs(ars.log, level="WARNING"):
+            self.assertEqual(changer.create(self.creation("10.0.0.0/24")), ars.CHANGE_DONE)
+        self.assertEqual(client.create_calls, ["10.0.0.0/24"])
+
+    def test_unavailable_api_defers(self):
+        client = FakeClient(create_results={"10.0.0.0/24": [RuntimeError("timeout")]},
+                            probes={"10.0.0.0/24": ars.PROBE_API_UNAVAILABLE})
+        changer = self.make(client)
+        with self.assertLogs(ars.log, level="WARNING"):
+            self.assertEqual(changer.create(self.creation("10.0.0.0/24")), ars.CHANGE_DEFERRED)
+        self.assertEqual(client.create_calls, ["10.0.0.0/24"])
+
+    def test_rejected_request_is_raised_without_retry(self):
+        client = FakeClient(create_results={"10.0.0.0/24": [http_error(422)]})
+        changer = self.make(client)
+        with self.assertRaises(requests.HTTPError):
+            changer.create(self.creation("10.0.0.0/24"))
+        self.assertEqual(client.create_calls, ["10.0.0.0/24"])
+        self.assertEqual(self.sleeps, [])
+
+    def test_max_deferred_counts_creations_and_deletions_together(self):
+        client = FakeClient(create_results={"10.0.0.0/24": [RuntimeError("500")]},
+                            delete_results={"r1": [RuntimeError("500")]})
+        changer = self.make(client, max_deferred=2)
+        with self.assertLogs(ars.log, level="WARNING"):
+            self.assertEqual(changer.create(self.creation("10.0.0.0/24")), ars.CHANGE_DEFERRED)
+            self.assertEqual(changer.delete(self.deletion("r1")), ars.CHANGE_DEFERRED)
+        calls_before = (list(client.create_calls), list(client.delete_calls))
+        self.assertEqual(changer.create(self.creation("10.0.1.0/24")), ars.CHANGE_DEFERRED)
+        self.assertEqual(changer.delete(self.deletion("r2")), ars.CHANGE_DEFERRED)
+        self.assertEqual((client.create_calls, client.delete_calls), calls_before)
+
+
+class IsPermanentErrorTest(unittest.TestCase):
+    def test_classification(self):
+        for status in (400, 401, 403, 404, 422):
+            self.assertTrue(ars.is_permanent_error(http_error(status)), status)
+        for status in (408, 429, 500, 502, 503):
+            self.assertFalse(ars.is_permanent_error(http_error(status)), status)
+        self.assertFalse(ars.is_permanent_error(requests.ConnectionError("refused")))
+        self.assertFalse(ars.is_permanent_error(requests.Timeout("slow")))
 
 
 class SyncNetbirdTest(unittest.TestCase):
@@ -304,38 +411,50 @@ class SyncNetbirdTest(unittest.TestCase):
         self.nb = ars.NetbirdConfig(
             api_url="https://nb.example.com/api", token="t", peer_id="peer1",
             route=ars.NetbirdRouteConfig(groups=("g1",)),
-            delete=ars.NetbirdDeleteConfig(pause=0.0))
+            changes=ars.NetbirdChangesConfig(pause=0.0, retry_sleep=0.0))
         self.routes = [managed_route("keep", "10.0.0.0/24"), managed_route("old", "10.9.0.0/24")]
         self.desired = {"10.0.0.0/24": ["AS1"], "10.0.2.0/24": ["AS2"]}
 
     def test_creates_and_deletes(self):
         client = FakeClient(routes=self.routes)
         self.assertEqual(ars.sync_netbird(self.nb, self.desired, False, client=client), 0)
-        self.assertEqual([payload["network"] for payload in client.created], ["10.0.2.0/24"])
+        self.assertEqual(client.create_calls, ["10.0.2.0/24"])
         self.assertEqual(client.delete_calls, ["old"])
 
     def test_dry_run_changes_nothing(self):
         client = FakeClient(routes=self.routes)
         self.assertEqual(ars.sync_netbird(self.nb, self.desired, True, client=client), 0)
-        self.assertEqual(client.created, [])
+        self.assertEqual(client.create_calls, [])
         self.assertEqual(client.delete_calls, [])
 
-    def test_create_errors_are_counted(self):
-        client = FakeClient(routes=self.routes)
-
-        def failing_create(payload):
-            raise RuntimeError("boom")
-        client.create_route = failing_create
+    def test_rejected_creations_are_failures(self):
+        client = FakeClient(routes=self.routes, create_results={"10.0.2.0/24": [http_error(422)]})
         with self.assertLogs(ars.log, level="ERROR"):
             self.assertEqual(ars.sync_netbird(self.nb, self.desired, False, client=client), 1)
+        # a rejected creation does not stop the deletions
+        self.assertEqual(client.delete_calls, ["old"])
 
-    def test_deferred_deletions_are_not_failures(self):
-        client = FakeClient(routes=self.routes, delete_results={"old": [RuntimeError("500")]})
-        nb = ars.NetbirdConfig(
-            api_url=self.nb.api_url, token="t", peer_id="peer1", route=self.nb.route,
-            delete=ars.NetbirdDeleteConfig(pause=0.0, retry_sleep=0.0))
+    def test_deferred_changes_are_not_failures(self):
+        client = FakeClient(routes=self.routes,
+                            create_results={"10.0.2.0/24": [RuntimeError("timeout")]},
+                            delete_results={"old": [RuntimeError("500")]})
         with self.assertLogs(ars.log, level="WARNING"):
-            self.assertEqual(ars.sync_netbird(nb, self.desired, False, client=client), 0)
+            self.assertEqual(ars.sync_netbird(self.nb, self.desired, False, client=client), 0)
+
+    def test_dead_api_during_creation_skips_deletions(self):
+        client = FakeClient(routes=self.routes,
+                            create_results={"10.0.2.0/24": [RuntimeError("timeout")]},
+                            probes={"10.0.2.0/24": ars.PROBE_API_UNAVAILABLE})
+        with self.assertLogs(ars.log, level="WARNING"):
+            self.assertEqual(ars.sync_netbird(self.nb, self.desired, False, client=client), 0)
+        self.assertEqual(client.delete_calls, [])
+
+    def test_pause_applies_to_creations_and_deletions(self):
+        nb = ars.NetbirdConfig(api_url="u", token="t", peer_id="p", route=self.nb.route,
+                               changes=ars.NetbirdChangesConfig(pause=0.25))
+        sleeps = []
+        ars.sync_netbird(nb, self.desired, False, client=FakeClient(routes=self.routes), sleep=sleeps.append)
+        self.assertEqual(sleeps, [0.25, 0.25])
 
 
 class PlanWireguardTest(unittest.TestCase):
@@ -379,9 +498,8 @@ class ParseConfigTest(unittest.TestCase):
     def test_minimal_netbird_and_defaults(self):
         cfg = ars.parse_config(self.NETBIRD)
         self.assertEqual(cfg.netbird.api_url, "https://nb.example.com/api")
-        self.assertEqual(cfg.netbird.threads, 20)
         self.assertEqual(cfg.netbird.route, ars.NetbirdRouteConfig(groups=("g1",), metric=9999, masquerade=True))
-        self.assertEqual(cfg.netbird.delete, ars.NetbirdDeleteConfig())
+        self.assertEqual(cfg.netbird.changes, ars.NetbirdChangesConfig())
         self.assertIsNone(cfg.wireguard)
 
     def test_full_config(self):
@@ -389,8 +507,8 @@ class ParseConfigTest(unittest.TestCase):
             "target": "netbird", "asns": ["AS1"], "dns_names": ["example.com"],
             "exclude": ["10.0.0.5/8"], "ipv4_only": True, "aggregate": {"min_fill": 0.75},
             "ripe": {"threads": 2, "timeout": 10, "min_peers_seeing": 3, "fail_on_empty": True},
-            "netbird": {"api_url": "u", "token": "t", "peer_id": "p", "threads": 4,
-                        "delete": {"threads": 2, "timeout": 5, "retry_sleep": 1, "max_deferred": 3, "pause": False},
+            "netbird": {"api_url": "u", "token": "t", "peer_id": "p",
+                        "changes": {"threads": 2, "timeout": 5, "retry_sleep": 1, "max_deferred": 3, "pause": False},
                         "route": {"groups": ["g1", "g2"], "metric": 10, "masquerade": False}},
         })
         self.assertEqual(cfg.dns_names, ("example.com",))
@@ -398,7 +516,7 @@ class ParseConfigTest(unittest.TestCase):
         self.assertTrue(cfg.ipv4_only)
         self.assertEqual(cfg.min_fill, 0.75)
         self.assertEqual(cfg.ripe, ars.RipeConfig(threads=2, timeout=10, min_peers_seeing=3, fail_on_empty=True))
-        self.assertEqual(cfg.netbird.delete, ars.NetbirdDeleteConfig(
+        self.assertEqual(cfg.netbird.changes, ars.NetbirdChangesConfig(
             threads=2, timeout=5, retry_sleep=1, max_deferred=3, pause=0.0))
         self.assertEqual(cfg.netbird.route, ars.NetbirdRouteConfig(groups=("g1", "g2"), metric=10, masquerade=False))
 
@@ -410,7 +528,7 @@ class ParseConfigTest(unittest.TestCase):
 
     def test_other_target_section_is_not_required(self):
         # a wireguard run must not fail because of missing netbird credentials
-        cfg = ars.parse_config({"target": "wireguard", "asns": ["AS1"], "netbird": {"threads": 5},
+        cfg = ars.parse_config({"target": "wireguard", "asns": ["AS1"], "netbird": {"changes": {"threads": 5}},
                                 "wireguard": {"file": "/tmp/routes.txt"}})
         self.assertIsNone(cfg.netbird)
 
@@ -429,6 +547,15 @@ class ParseConfigTest(unittest.TestCase):
         with self.assertLogs(ars.log, level="WARNING") as logs:
             self.assert_error(raw, "missing netbird.route.groups")
         self.assertTrue(any("unknown key 'route'" in line for line in logs.output))
+
+    def test_keys_of_the_old_layout_are_reported(self):
+        raw = dict(self.NETBIRD, netbird=dict(self.NETBIRD["netbird"], threads=20, delete={"threads": 4}))
+        with self.assertLogs(ars.log, level="WARNING") as logs:
+            cfg = ars.parse_config(raw)
+        self.assertTrue(any("unknown key 'netbird.threads'" in line for line in logs.output))
+        self.assertTrue(any("unknown key 'netbird.delete'" in line for line in logs.output))
+        # ignored keys leave the safe sequential default in place
+        self.assertEqual(cfg.netbird.changes.threads, 1)
 
     def test_unknown_nested_key_is_a_warning_only(self):
         raw = dict(self.NETBIRD, ripe={"thread": 5})
@@ -468,15 +595,15 @@ class ParseConfigTest(unittest.TestCase):
         self.assert_error(dict(base, ripe=["threads"]), "ripe must be a mapping")
         self.assert_error(dict(base, netbird=dict(base["netbird"], route={"groups": "g1"})),
                           "netbird.route.groups must be a list")
-        self.assert_error(dict(base, netbird=dict(base["netbird"], delete={"pause": -1})),
-                          "netbird.delete.pause must not be negative")
-        self.assert_error(dict(base, netbird=dict(base["netbird"], delete={"pause": "long"})),
-                          "netbird.delete.pause must be a number")
+        self.assert_error(dict(base, netbird=dict(base["netbird"], changes={"pause": -1})),
+                          "netbird.changes.pause must not be negative")
+        self.assert_error(dict(base, netbird=dict(base["netbird"], changes={"pause": "long"})),
+                          "netbird.changes.pause must be a number")
 
     def test_pause_variants(self):
         def pause(value):
-            raw = dict(self.NETBIRD, netbird=dict(self.NETBIRD["netbird"], delete={"pause": value}))
-            return ars.parse_config(raw).netbird.delete.pause
+            raw = dict(self.NETBIRD, netbird=dict(self.NETBIRD["netbird"], changes={"pause": value}))
+            return ars.parse_config(raw).netbird.changes.pause
         self.assertEqual(pause(None), 0.5)
         self.assertEqual(pause(True), 0.5)
         self.assertEqual(pause(False), 0.0)
