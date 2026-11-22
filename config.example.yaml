@@ -36,19 +36,19 @@ netbird:
   api_url: https://api.netbird.io/api   # required
   token: "..."             # required
   peer_id: "..."           # required: routing peer
-  threads: 20              # used for route creation
   route:                   # attributes of the routes being created
     groups: ["..."]        # required: distribution group ids
     metric: 9999
     masquerade: true
-  delete:
-    threads: 1             # deletion is heavy on the management service,
-                           # keep it (almost) sequential
-    timeout: 60            # per DELETE request, seconds
-    retry_sleep: 15        # pause between a failed DELETE and the API
+  changes:                 # rules for every route change: creation and
+                           # deletion alike
+    threads: 1             # changes are heavy on the management service,
+                           # keep them (almost) sequential
+    timeout: 60            # per POST / DELETE request, seconds
+    retry_sleep: 15        # pause between a failed request and the API
                            # probe + second attempt, seconds
-    max_deferred: 5        # stop deleting for this run after that many
-                           # routes had to be deferred
-    pause: 0.5             # pause after every DELETE, seconds, lets the
+    max_deferred: 5        # stop changing anything for this run after
+                           # that many changes had to be deferred
+    pause: 0.5             # pause after every change, seconds, lets the
                            # management service push the update to peers;
                            # false = no pause

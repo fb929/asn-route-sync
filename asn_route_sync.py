@@ -30,7 +30,7 @@ from netaddr import AddrFormatError, IPNetwork, IPSet, cidr_merge
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-__version__ = "1.0.0"
+__version__ = "2.0.0"
 
 APP_NAME = "asn-route-sync"
 TARGET_NETBIRD = "netbird"
@@ -47,14 +47,18 @@ NETBIRD_NETWORK_ID_MAX_LENGTH = 40
 WG_FILE_HEADER = f"# Managed by {APP_NAME} - do not edit by hand"
 DNS_SOURCE = "dns_names"
 
-# outcomes of a single route deletion
-DELETE_DONE = "done"
-DELETE_DEFERRED = "deferred"
+# outcomes of a single route change (creation or deletion)
+CHANGE_DONE = "done"
+CHANGE_DEFERRED = "deferred"
 
-# outcomes of the API probe made between two DELETE attempts
+# outcomes of the API probe made between two attempts of a change
 PROBE_ROUTE_PRESENT = "present"
 PROBE_ROUTE_GONE = "gone"
 PROBE_API_UNAVAILABLE = "unavailable"
+
+# HTTP 4xx answers that are worth a second attempt; every other 4xx means
+# the request itself is wrong and repeating it cannot help
+RETRYABLE_CLIENT_ERRORS = (408, 429)
 
 log = logging.getLogger(APP_NAME)
 
@@ -77,8 +81,9 @@ class RipeConfig:
 
 
 @dataclass(frozen=True)
-class NetbirdDeleteConfig:
-    # deletion is heavy on the management service, keep it (almost) sequential
+class NetbirdChangesConfig:
+    """Rules for every route change - creation and deletion alike."""
+    # changes are heavy on the management service, keep them (almost) sequential
     threads: int = 1
     timeout: float = 60
     retry_sleep: float = 15
@@ -99,8 +104,7 @@ class NetbirdConfig:
     token: str
     peer_id: str
     route: NetbirdRouteConfig
-    threads: int = 20
-    delete: NetbirdDeleteConfig = field(default_factory=NetbirdDeleteConfig)
+    changes: NetbirdChangesConfig = field(default_factory=NetbirdChangesConfig)
 
 
 @dataclass(frozen=True)
@@ -137,8 +141,7 @@ CONFIG_SCHEMA = {
         'api_url': None,
         'token': None,
         'peer_id': None,
-        'threads': None,
-        'delete': {'threads': None, 'timeout': None, 'retry_sleep': None, 'max_deferred': None, 'pause': None},
+        'changes': {'threads': None, 'timeout': None, 'retry_sleep': None, 'max_deferred': None, 'pause': None},
         'route': {'groups': None, 'metric': None, 'masquerade': None},
     },
     'wireguard': {'file': None, 'interface': None, 'apply_routes': None},
@@ -321,13 +324,13 @@ def _parse_ripe(raw):
 def _parse_netbird(raw):
     nb, path = _section(raw, 'netbird'), "netbird."
 
-    delete, delete_path, delete_defaults = _section(nb, 'delete'), "netbird.delete.", NetbirdDeleteConfig()
-    delete_cfg = NetbirdDeleteConfig(
-        threads=_int(delete, delete_path, 'threads', delete_defaults.threads, minimum=1),
-        timeout=_float(delete, delete_path, 'timeout', delete_defaults.timeout, minimum=0),
-        retry_sleep=_float(delete, delete_path, 'retry_sleep', delete_defaults.retry_sleep, minimum=0),
-        max_deferred=_int(delete, delete_path, 'max_deferred', delete_defaults.max_deferred, minimum=1),
-        pause=_pause(delete, delete_path, 'pause', delete_defaults.pause),
+    changes, changes_path, defaults = _section(nb, 'changes'), "netbird.changes.", NetbirdChangesConfig()
+    changes_cfg = NetbirdChangesConfig(
+        threads=_int(changes, changes_path, 'threads', defaults.threads, minimum=1),
+        timeout=_float(changes, changes_path, 'timeout', defaults.timeout, minimum=0),
+        retry_sleep=_float(changes, changes_path, 'retry_sleep', defaults.retry_sleep, minimum=0),
+        max_deferred=_int(changes, changes_path, 'max_deferred', defaults.max_deferred, minimum=1),
+        pause=_pause(changes, changes_path, 'pause', defaults.pause),
     )
 
     route, route_path = _section(nb, 'route'), "netbird.route."
@@ -342,8 +345,7 @@ def _parse_netbird(raw):
         token=_str(nb, path, 'token'),
         peer_id=_str(nb, path, 'peer_id'),
         route=route_cfg,
-        threads=_int(nb, path, 'threads', NetbirdConfig.threads, minimum=1),
-        delete=delete_cfg,
+        changes=changes_cfg,
     )
 
 
@@ -577,6 +579,10 @@ def build_desired(cfg):
 
 
 # netbird target {{
+def is_managed(route):
+    return (route.get("description") or "").startswith(NETBIRD_MARKER)
+
+
 class NetbirdClient:
     """Thin wrapper around the NetBird routes API."""
 
@@ -586,25 +592,32 @@ class NetbirdClient:
             "Content-Type": "application/json",
         }
         self._routes_url = f"{nb.api_url}/routes"
-        self._delete_timeout = nb.delete.timeout
-        self._session = make_session(nb.threads, headers=headers)
-        # DELETE runs its own attempt -> sleep -> probe -> attempt sequence
-        # (see RouteDeleter), so transparent urllib3 retries are switched off
-        # for it: otherwise every "attempt" would silently be up to five requests
-        self._delete_session = make_session(nb.delete.threads, headers=headers, retries=0)
+        self._change_timeout = nb.changes.timeout
+        # reads: transparent urllib3 retries are fine
+        self._session = make_session(nb.changes.threads, headers=headers)
+        # changes run their own attempt -> sleep -> probe -> attempt sequence
+        # (see RouteChanger), so transparent urllib3 retries are switched off
+        # for them: otherwise every "attempt" would silently be up to five requests
+        self._change_session = make_session(nb.changes.threads, headers=headers, retries=0)
 
     def list_routes(self):
         response = self._session.get(self._routes_url, timeout=NETBIRD_TIMEOUT)
         response.raise_for_status()
         return response.json()
 
-    def create_route(self, payload):
-        self._session.post(self._routes_url, json=payload, timeout=NETBIRD_TIMEOUT).raise_for_status()
+    def try_create_route(self, payload):
+        """Single POST attempt. Returns None on success, the error otherwise."""
+        try:
+            response = self._change_session.post(self._routes_url, json=payload, timeout=self._change_timeout)
+            response.raise_for_status()
+        except requests.RequestException as e:
+            return e
+        return None
 
     def try_delete_route(self, route_id):
         """Single DELETE attempt. Returns None on success, the error otherwise."""
         try:
-            response = self._delete_session.delete(f"{self._routes_url}/{route_id}", timeout=self._delete_timeout)
+            response = self._change_session.delete(f"{self._routes_url}/{route_id}", timeout=self._change_timeout)
             if response.status_code == 404:
                 # already gone, e.g. an earlier attempt timed out on the
                 # client side but was completed by the server
@@ -616,9 +629,9 @@ class NetbirdClient:
 
     def probe_route(self, route_id):
         """
-        Cheap API availability check: fetches the very route that is about to
-        be deleted. Besides "is the API alive" it also tells whether the
-        failed DELETE actually went through.
+        Cheap API availability check after a failed DELETE: fetches the very
+        route that is being deleted. Besides "is the API alive" it also tells
+        whether the failed DELETE actually went through.
         """
         try:
             response = self._session.get(f"{self._routes_url}/{route_id}", timeout=NETBIRD_TIMEOUT)
@@ -631,6 +644,23 @@ class NetbirdClient:
             return PROBE_ROUTE_PRESENT
         log.warning("netbird: API probe returned HTTP %d", response.status_code)
         return PROBE_API_UNAVAILABLE
+
+    def probe_network(self, prefix):
+        """
+        API availability check after a failed POST. A route that was not
+        created has no id to fetch, so the whole list is read and searched
+        for a managed route of this network: the failed POST may have been
+        completed by the server, and repeating it would leave a duplicate.
+        """
+        try:
+            routes = self.list_routes()
+        except (requests.RequestException, ValueError) as e:
+            log.warning("netbird: API probe failed: %s", e)
+            return PROBE_API_UNAVAILABLE
+        for route in routes:
+            if route.get("network") and is_managed(route) and str(IPNetwork(route["network"]).cidr) == prefix:
+                return PROBE_ROUTE_PRESENT
+        return PROBE_ROUTE_GONE
 
 
 @dataclass(frozen=True)
@@ -647,10 +677,6 @@ class NetbirdPlan:
         """[(prefix, route, reason), ...]"""
         return ([(prefix, route, "obsolete") for prefix, route in self.obsolete]
                 + [(prefix, route, "duplicate") for prefix, route in self.duplicates])
-
-
-def is_managed(route):
-    return (route.get("description") or "").startswith(NETBIRD_MARKER)
 
 
 def plan_netbird(routes, desired):
@@ -703,80 +729,116 @@ def route_payload(prefix, sources, nb):
     }
 
 
-class RouteDeleter:
+def is_permanent_error(error):
     """
-    Deletes routes one by one: DELETE -> sleep -> API probe -> DELETE; a route
-    that still cannot be deleted is deferred to the next run. Safe to call
-    from several threads.
+    True for an HTTP 4xx answer (bad token, rejected payload, ...): the API is
+    alive and has refused this very request, so a retry cannot succeed.
+    """
+    response = getattr(error, "response", None)
+    status = getattr(response, "status_code", None)
+    return status is not None and 400 <= status < 500 and status not in RETRYABLE_CLIENT_ERRORS
+
+
+class RouteChanger:
+    """
+    Applies route changes - creations and deletions - one by one under the
+    same rules (`netbird.changes`): attempt -> sleep -> API probe -> second
+    attempt; a change that still cannot be applied is deferred to the next
+    run, where the diff finds it again. Safe to call from several threads.
+
+    A request the API has refused for good (HTTP 4xx) is not retried and not
+    deferred: it is raised, so the run is reported as failed.
     """
 
-    def __init__(self, client, delete_cfg, dry_run, sleep=None):
+    def __init__(self, client, changes_cfg, dry_run, sleep=None):
         self._client = client
-        self._cfg = delete_cfg
+        self._cfg = changes_cfg
         self._dry_run = dry_run
         self._sleep = sleep or time.sleep
-        # set once the API is considered unusable for deletions in this run;
-        # every deletion that has not started yet is deferred without a
+        # set once the API is considered unusable for changes in this run;
+        # every change that has not started yet is deferred without a
         # request, so a dead or overloaded API does not cost (timeout + sleep)
         # per route
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._deferred = 0
 
+    def create(self, item):
+        """item is (prefix, payload). Returns CHANGE_DONE or CHANGE_DEFERRED."""
+        prefix, payload = item
+        return self._change(
+            action="creating",
+            what=f"route {prefix}",
+            attempt=lambda: self._client.try_create_route(payload),
+            probe=lambda: self._client.probe_network(prefix),
+            applied_when=PROBE_ROUTE_PRESENT,
+        )
+
     def delete(self, item):
-        """item is (prefix, route, reason). Returns DELETE_DONE or DELETE_DEFERRED."""
+        """item is (prefix, route, reason). Returns CHANGE_DONE or CHANGE_DEFERRED."""
         prefix, route, reason = item
+        route_id = route['id']
+        return self._change(
+            action="deleting",
+            what=f"{reason} route {prefix} ({route_id})",
+            attempt=lambda: self._client.try_delete_route(route_id),
+            probe=lambda: self._client.probe_route(route_id),
+            applied_when=PROBE_ROUTE_GONE,
+        )
+
+    def _change(self, action, what, attempt, probe, applied_when):
         if self._stop.is_set():
-            return DELETE_DEFERRED
-        log.info("netbird: deleting %s route %s (%s)", reason, prefix, route['id'])
+            return CHANGE_DEFERRED
+        log.info("netbird: %s %s", action, what)
         if self._dry_run:
-            return DELETE_DONE
-        outcome = self._delete_with_retry(prefix, route)
-        # no point in pausing once deletions are stopped: whatever is left
-        # in the queue is skipped without touching the API
+            return CHANGE_DONE
+        outcome = self._attempt_with_retry(action, what, attempt, probe, applied_when)
+        # no point in pausing once changes are stopped: whatever is left in
+        # the queue is skipped without touching the API
         if self._cfg.pause and not self._stop.is_set():
             # lets the management service push the update to peers
             self._sleep(self._cfg.pause)
         return outcome
 
-    def _delete_with_retry(self, prefix, route):
-        route_id = route['id']
-
-        error = self._client.try_delete_route(route_id)
+    def _attempt_with_retry(self, action, what, attempt, probe, applied_when):
+        error = attempt()
         if error is None:
-            return DELETE_DONE
-        log.warning("netbird: deleting route %s (%s) failed: %s - retrying in %gs",
-                    prefix, route_id, error, self._cfg.retry_sleep)
+            return CHANGE_DONE
+        if is_permanent_error(error):
+            raise error
+        log.warning("netbird: %s %s failed: %s - retrying in %gs", action, what, error, self._cfg.retry_sleep)
         self._sleep(self._cfg.retry_sleep)
 
         if self._stop.is_set():
             # another thread has found the API unusable in the meantime
-            return DELETE_DEFERRED
-        probe = self._client.probe_route(route_id)
-        if probe == PROBE_ROUTE_GONE:
-            log.info("netbird: route %s (%s) is already gone, the first DELETE went through", prefix, route_id)
-            return DELETE_DONE
-        if probe == PROBE_API_UNAVAILABLE:
+            return CHANGE_DEFERRED
+        state = probe()
+        if state == applied_when:
+            log.info("netbird: %s %s: the first attempt went through", action, what)
+            return CHANGE_DONE
+        if state == PROBE_API_UNAVAILABLE:
             self._stop.set()
-            return self._defer(prefix, route_id, "API is unavailable")
+            return self._defer(action, what, "API is unavailable")
 
-        error = self._client.try_delete_route(route_id)
+        error = attempt()
         if error is None:
-            return DELETE_DONE
-        return self._defer(prefix, route_id, f"second attempt failed: {error}")
+            return CHANGE_DONE
+        if is_permanent_error(error):
+            raise error
+        return self._defer(action, what, f"second attempt failed: {error}")
 
-    def _defer(self, prefix, route_id, why):
-        log.warning("netbird: deleting route %s (%s) deferred to the next run: %s", prefix, route_id, why)
+    def _defer(self, action, what, why):
+        log.warning("netbird: %s %s deferred to the next run: %s", action, what, why)
         with self._lock:
             self._deferred += 1
             if self._deferred >= self._cfg.max_deferred and not self._stop.is_set():
-                log.warning("netbird: %d deletions deferred, not deleting anything else in this run",
+                log.warning("netbird: %d changes deferred, not changing anything else in this run",
                             self._deferred)
                 self._stop.set()
-        return DELETE_DEFERRED
+        return CHANGE_DEFERRED
 
 
-def sync_netbird(nb, desired, dry_run, client=None):
+def sync_netbird(nb, desired, dry_run, client=None, sleep=None):
     """Returns the number of failed API operations."""
     client = client or NetbirdClient(nb)
 
@@ -787,29 +849,32 @@ def sync_netbird(nb, desired, dry_run, client=None):
         # foreign routes are never touched; show a few so leftovers of an
         # older script version (different description) are easy to recognise
         log.info("netbird: foreign route sample: %s | %r", prefix, route.get("description"))
+    to_delete = plan.to_delete
     log.info("netbird: %d to create, %d obsolete + %d duplicate to delete",
              len(plan.to_create), len(plan.obsolete), len(plan.duplicates))
 
-    def create_route(prefix):
-        log.info("netbird: creating route %s", prefix)
-        if not dry_run:
-            client.create_route(route_payload(prefix, desired[prefix], nb))
+    # one changer for both phases: the deferred counter and the "API is
+    # unusable" stop flag are shared, so deletions are not attempted against
+    # an API that creations have just found dead
+    changer = RouteChanger(client, nb.changes, dry_run, sleep=sleep)
 
-    _, create_errors = run_parallel(create_route, plan.to_create, nb.threads)
-    for prefix, e in create_errors:
+    to_create = [(prefix, route_payload(prefix, desired[prefix], nb)) for prefix in plan.to_create]
+    create_results, create_errors = run_parallel(changer.create, to_create, nb.changes.threads)
+    for (prefix, _), e in create_errors:
         log.error("netbird: error creating route %s: %s", prefix, e)
+    if to_create:
+        log.info("netbird: %d routes created, %d deferred to the next run, %d errors",
+                 create_results.count(CHANGE_DONE), create_results.count(CHANGE_DEFERRED), len(create_errors))
 
-    to_delete = plan.to_delete
-    deleter = RouteDeleter(client, nb.delete, dry_run)
-    delete_results, delete_errors = run_parallel(deleter.delete, to_delete, nb.delete.threads)
+    delete_results, delete_errors = run_parallel(changer.delete, to_delete, nb.changes.threads)
     for (prefix, route, _), e in delete_errors:
         log.error("netbird: error deleting route %s (%s): %s", prefix, route['id'], e)
     if to_delete:
         log.info("netbird: %d routes deleted, %d deferred to the next run, %d errors",
-                 delete_results.count(DELETE_DONE), delete_results.count(DELETE_DEFERRED), len(delete_errors))
+                 delete_results.count(CHANGE_DONE), delete_results.count(CHANGE_DEFERRED), len(delete_errors))
 
-    # deferred deletions are not failures: the routes are still there, so the
-    # next run finds them in the diff again and retries on its own
+    # deferred changes are not failures: the next run finds them in the diff
+    # again and retries on its own
     return len(create_errors) + len(delete_errors)
 # }}
 
