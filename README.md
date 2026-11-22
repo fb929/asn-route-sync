@@ -1,134 +1,117 @@
 # ASN Route Sync
 
-Synchronizes NetBird, WireGuard routes with prefixes announced by selected ASNs from RIPE.
+Keeps routes in sync with the prefixes announced by a set of ASNs (taken from
+[RIPEstat](https://stat.ripe.net/)) plus the addresses of resolved DNS names.
 
-The script:
+Two targets are supported:
 
-* Downloads announced prefixes from RIPE Stat API
-* Removes existing NetBird, WireGuard routes before recreating them
-* Creates routes with a configurable peer, metric, groups, and masquerading settings
-* Uses a YAML configuration file
+* `netbird` - creates and deletes routes through the NetBird Management API
+* `wireguard` - maintains a route file (one CIDR per line) and adds / deletes
+  kernel routes on a WireGuard interface
+
+## How it works
+
+1. Fetch the announced prefixes of every configured ASN from RIPEstat and
+   resolve `dns_names`. If any ASN fails to load, the run is aborted: a
+   partial list would delete the routes of that ASN.
+2. Merge the prefixes, optionally fold neighbours into supernets
+   (`aggregate.min_fill`), then subtract `exclude`.
+3. Diff the result against the target and apply only the difference.
+
+Only routes owned by the script are ever deleted:
+
+* **netbird** - a route is owned when its description starts with
+  `Managed by RIPE sync:`. Other routes are left alone, and a network that
+  already has a route (even a foreign one) is not created again. Attributes
+  of existing routes (groups, metric, masquerade, peer) are not updated.
+* **wireguard** - the route file is the record of what the script manages.
+  Additions are diffed against the kernel routing table, so routes lost on an
+  interface restart come back on the next run; deletions are limited to
+  prefixes from the file.
+
+NetBird route deletion is heavy on a self-hosted management service, so it is
+sequential by default and handled as: DELETE -> on failure sleep -> probe the
+API -> DELETE again -> if it still fails, leave the route for the next run.
+Deferred deletions do not make the run fail.
 
 ## Requirements
 
-* Python 3.9+
-* NetBird Management API access token
-* A routing peer configured in NetBird
+* Python 3.9+ (3.10+ to run the tests)
+* `requests`, `pyyaml`, `netaddr`
+* netbird target: a Management API token and a routing peer
+* wireguard target: root and `iproute2` on the host with the interface
 
 ## Installation
 
-Install dependencies:
-
 ```bash
-pip install requests pyyaml
+git clone https://github.com/fb929/asn-route-sync.git /opt/asn-route-sync
+pip install requests pyyaml netaddr
 ```
 
-Clone the repository:
-
-```bash
-git clone https://github.com/fb929/netbird-ripe-sync.git
-cd netbird-ripe-sync
-```
+On AlmaLinux 10 the distribution packages can be used instead of pip, see
+`requirements.almalinux10`.
 
 ## Configuration
 
-Create a `.config.yaml` file:
+Copy `config.example.yaml` to `.config.yaml` next to the script and edit it.
+`config.example.yaml` is the reference for every key and its default.
+
+The config is looked up in this order (the first existing file wins), unless
+`--config` is given:
+
+1. `~/.asn_route_sync.yaml`
+2. `./.config.yaml`
+3. `.config.yaml` next to the script
+
+The whole config is validated before any request is made. Unknown keys are
+reported with a warning and ignored.
+
+Minimal NetBird config:
 
 ```yaml
+target: netbird
+asns: [AS15169, AS62041]
 netbird:
-  api_url: "https://netbird.example.com/api"
-  token: "YOUR_NETBIRD_TOKEN"
-  peer_id: "YOUR_ROUTING_PEER_ID"
-
-route:
-  metric: 9999
-  masquerade: true
-  groups:
-    - "d8cat8ako0rs739ir2kg"
-
-asns:
-  - "AS15169"
-  - "AS62041"
-  - "AS59930"
+  api_url: https://netbird.example.com/api
+  token: YOUR_NETBIRD_TOKEN
+  peer_id: YOUR_ROUTING_PEER_ID
+  route:
+    groups: [YOUR_DISTRIBUTION_GROUP_ID]
 ```
 
-### Configuration Parameters
-
-#### netbird.api_url
-
-NetBird Management API URL.
-
-Example:
+Minimal WireGuard config:
 
 ```yaml
-api_url: "https://netbird.example.com/api"
-```
-
-#### netbird.token
-
-NetBird API token with permissions to manage routes.
-
-#### netbird.peer_id
-
-Routing peer that will advertise the routes.
-
-#### route.metric
-
-Route metric.
-
-Example:
-
-```yaml
-metric: 9999
-```
-
-#### route.masquerade
-
-Enable source NAT (masquerading) on the routing peer.
-
-Example:
-
-```yaml
-masquerade: true
-```
-
-#### route.groups
-
-Distribution groups that should receive the routes.
-
-Example:
-
-```yaml
-groups:
-  - "d8cat8ako0rs739ir2kg"
-```
-
-#### asns
-
-List of ASNs to synchronize.
-
-Example:
-
-```yaml
-asns:
-  - "AS62041"
-  - "AS59930"
+target: wireguard
+asns: [AS15169, AS62041]
+exclude: [203.0.113.10/32]   # the tunnel endpoint
+wireguard:
+  file: /etc/wireguard/routes.txt
 ```
 
 ## Usage
 
-Run the script:
-
 ```bash
-python sync-ripe-routes.py
+python3 asn_route_sync.py --dry-run             # only print what would be changed
+python3 asn_route_sync.py                       # sync the target from the config
+python3 asn_route_sync.py --target wireguard    # override `target:`
+python3 asn_route_sync.py --config /path/to/config.yaml
+python3 asn_route_sync.py --version
 ```
 
-## How It Works
+The exit code is 0 on success and 1 on a fatal error or when any create /
+delete operation failed. Logs go to stderr.
 
-1. Fetch existing routes from NetBird.
-2. Fetch announced prefixes for configured ASNs from RIPE.
-3. Delete matching existing routes.
-4. Recreate routes using the latest RIPE data.
+A cron example is in the `cron` file.
+
+## Tests
+
+```bash
+python3 -m unittest discover --start-directory tests --verbose
+```
+
+The tests cover the network-free parts: aggregation, source attribution, the
+NetBird and WireGuard diffs, deletion retry logic and config validation.
 
 ## License
 

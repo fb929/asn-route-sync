@@ -1,25 +1,54 @@
-target: wireguard        # or netbird; overridable with --target
-ipv4_only: true
-exclude:                 # optional, subtracted from the result
-  - 10.0.0.0/8
-aggregate:
-  min_fill: 0.75         # optional; remove the key to disable lossy aggregation
+# Full config reference. Values shown for optional keys are the defaults
+# unless stated otherwise. Unknown keys are reported with a warning.
 
-asns: [AS12345, AS67890]
-dns_names: [example.com]
+target: wireguard          # required (or --target): netbird | wireguard
+
+# What to route. At least one of asns / dns_names is required.
+asns: [AS12345, 67890]     # "AS" prefix is optional
+dns_names: [example.com]   # resolved on every run, both A and AAAA
+
+exclude:                   # optional, subtracted from the result;
+  - 10.0.0.0/8             # always put the tunnel endpoint IP here
+ipv4_only: false           # true = drop IPv6 prefixes
+
+aggregate:
+  min_fill: 0.75           # no default: without the key only exact merging
+                           # is done. With it, neighbouring networks are
+                           # folded into a common supernet when real
+                           # prefixes fill at least this share of it (0..1].
+                           # This routes address space nobody announced.
+
 ripe:
   threads: 5
+  timeout: 30              # per request, seconds
+  min_peers_seeing: 0      # RIPEstat's own default is 10, which hides
+                           # regionally announced prefixes
+  fail_on_empty: false     # true = abort when an ASN announces nothing
 
+# Used with target: wireguard
 wireguard:
-  file: /etc/wireguard/via-amsnl1.txt
+  file: /etc/wireguard/via-amsnl1.txt   # required: route file, one CIDR per line
   interface: wg0
+  apply_routes: true       # false = only maintain the file
 
+# Used with target: netbird
 netbird:
-  api_url: https://api.netbird.io/api
-  token: "..."
-  peer_id: "..."
-  threads: 20
-route:
-  metric: 9999
-  groups: ["..."]
-  masquerade: true
+  api_url: https://api.netbird.io/api   # required
+  token: "..."             # required
+  peer_id: "..."           # required: routing peer
+  threads: 20              # used for route creation
+  route:                   # attributes of the routes being created
+    groups: ["..."]        # required: distribution group ids
+    metric: 9999
+    masquerade: true
+  delete:
+    threads: 1             # deletion is heavy on the management service,
+                           # keep it (almost) sequential
+    timeout: 60            # per DELETE request, seconds
+    retry_sleep: 15        # pause between a failed DELETE and the API
+                           # probe + second attempt, seconds
+    max_deferred: 5        # stop deleting for this run after that many
+                           # routes had to be deferred
+    pause: 0.5             # pause after every DELETE, seconds, lets the
+                           # management service push the update to peers;
+                           # false = no pause
