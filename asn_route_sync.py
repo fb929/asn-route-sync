@@ -32,7 +32,7 @@ from netaddr import AddrFormatError, IPNetwork, IPSet, cidr_merge
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-__version__ = "3.0.0"
+__version__ = "3.1.0"
 
 APP_NAME = "asn-route-sync"
 TARGET_NETBIRD = "netbird"
@@ -1200,6 +1200,19 @@ def sync_wireguard(wg, desired, dry_run):
 # }}
 
 
+def run(args):
+    """Does the whole sync. Returns True when any operation failed."""
+    cfg = parse_config(load_config_file(args.config), args.target)
+
+    if cfg.target == TARGET_NETBIRD:
+        failures = sync_netbird(cfg.netbird, build_desired_by_exit(cfg), args.dry_run)
+    else:
+        prefixes = collect_prefixes(cfg, cfg.asns, cfg.dns_names)
+        desired = build_desired(cfg, prefixes.select(cfg.asns, cfg.dns_names))
+        failures = sync_wireguard(cfg.wireguard, desired, args.dry_run)
+    return bool(failures)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Sync RIPE-announced networks into NetBird or a WireGuard route file")
     parser.add_argument("--config", help="path to YAML config (default: ~/.<script>.yaml, ./.config.yaml, <script dir>/.config.yaml)")
@@ -1214,21 +1227,24 @@ def main(argv=None):
         datefmt="%Y-%m-%d %H:%M:%S",
         stream=sys.stderr,
     )
-    log.info("%s %s", APP_NAME, __version__)
+    started = time.monotonic()
+    log.info("%s %s started%s", APP_NAME, __version__, " (dry-run)" if args.dry_run else "")
 
     try:
-        cfg = parse_config(load_config_file(args.config), args.target)
-
-        if cfg.target == TARGET_NETBIRD:
-            failures = sync_netbird(cfg.netbird, build_desired_by_exit(cfg), args.dry_run)
-        else:
-            prefixes = collect_prefixes(cfg, cfg.asns, cfg.dns_names)
-            desired = build_desired(cfg, prefixes.select(cfg.asns, cfg.dns_names))
-            failures = sync_wireguard(cfg.wireguard, desired, args.dry_run)
+        failed = run(args)
+        outcome = "some route changes failed" if failed else "ok"
     except (SyncError, requests.RequestException) as e:
         log.error("%s", e)
-        return 1
-    return 1 if failures else 0
+        failed, outcome = True, "failed"
+    except Exception:  # noqa: BLE001 - the run must not end without its closing line
+        log.exception("unexpected error")
+        failed, outcome = True, "crashed"
+
+    # the closing line is written on every path, so a run that has no such
+    # line in the log was killed or is still going
+    log.log(logging.ERROR if failed else logging.INFO,
+            "%s finished in %.1fs: %s", APP_NAME, time.monotonic() - started, outcome)
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

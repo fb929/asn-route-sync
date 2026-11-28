@@ -946,5 +946,50 @@ class ExampleConfigTest(unittest.TestCase):
         self.assertGreaterEqual(len(ars.parse_config(raw, "netbird").netbird.exits), 2)
 
 
+class MainLogTest(unittest.TestCase):
+    """Every run is framed by a "started" and a "finished" line."""
+
+    def run_main(self, argv, run=None):
+        original = ars.run
+        if run is not None:
+            ars.run = run
+        try:
+            with self.assertLogs(ars.log, level="INFO") as logs:
+                exit_code = ars.main(argv)
+        finally:
+            ars.run = original
+        return exit_code, logs.output
+
+    def test_successful_run(self):
+        exit_code, lines = self.run_main([], run=lambda args: False)
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(lines[0], f"INFO:{ars.APP_NAME}:{ars.APP_NAME} {ars.__version__} started")
+        self.assertRegex(lines[-1], rf"^INFO:{ars.APP_NAME}:{ars.APP_NAME} finished in \d+\.\ds: ok$")
+
+    def test_dry_run_is_named_in_the_first_line(self):
+        _, lines = self.run_main(["--dry-run"], run=lambda args: False)
+        self.assertTrue(lines[0].endswith("started (dry-run)"))
+
+    def test_failed_changes(self):
+        exit_code, lines = self.run_main([], run=lambda args: True)
+        self.assertEqual(exit_code, 1)
+        self.assertRegex(lines[-1], r"^ERROR:.* finished in \d+\.\ds: some route changes failed$")
+
+    def test_fatal_error(self):
+        exit_code, lines = self.run_main(["--config", "/nonexistent/config.yaml"])
+        self.assertEqual(exit_code, 1)
+        self.assertTrue(lines[0].endswith("started"))
+        self.assertIn("no config file found", lines[-2])
+        self.assertRegex(lines[-1], r"^ERROR:.* finished in \d+\.\ds: failed$")
+
+    def test_unexpected_exception_still_gets_the_closing_line(self):
+        def boom(args):
+            raise ValueError("bug")
+        exit_code, lines = self.run_main([], run=boom)
+        self.assertEqual(exit_code, 1)
+        self.assertTrue(any("unexpected error" in line and "ValueError: bug" in line for line in lines))
+        self.assertRegex(lines[-1], r"^ERROR:.* finished in \d+\.\ds: crashed$")
+
+
 if __name__ == "__main__":
     unittest.main()

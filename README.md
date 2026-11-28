@@ -150,7 +150,9 @@ python3 asn_route_sync.py --version
 ```
 
 The exit code is 0 on success and 1 on a fatal error or when any create /
-update / delete operation failed. Logs go to stderr.
+update / delete operation failed. Logs go to stderr; every run begins with a
+`started` line and ends with a `finished in <seconds>: <outcome>` line, so a
+run without the closing line was killed or is still going.
 
 A cron example is in the `cron` file.
 
