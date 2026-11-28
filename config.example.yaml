@@ -3,7 +3,8 @@
 
 target: wireguard          # required (or --target): netbird | wireguard
 
-# What to route. At least one of asns / dns_names is required.
+# What to route: the default source lists. wireguard routes all of them;
+# a netbird exit routes them unless it has lists of its own.
 asns: [AS12345, 67890]     # "AS" prefix is optional
 dns_names: [example.com]   # resolved on every run, both A and AAAA
 
@@ -35,16 +36,32 @@ wireguard:
 netbird:
   api_url: https://api.netbird.io/api   # required
   token: "..."             # required
-  peer_id: "..."           # required: routing peer
-  route:                   # attributes of the routes being created
-    groups: ["..."]        # required: distribution group ids
+  route:                   # defaults for the routes of every exit
     metric: 9999
     masquerade: true
-  changes:                 # rules for every route change: creation and
-                           # deletion alike
+  exits:                   # required: where the routes go. Every exit is a
+                           # "routing peer + distribution groups" pair and
+                           # gets its own set of routes, so a network listed
+                           # for two exits becomes two routes.
+    - name: ams            # required, unique: 1-12 chars of a-z 0-9 - _ ;
+                           # it tags the exit's routes (description and
+                           # network_id), so do not rename an exit in use
+      peer_id: "ams-peer-id"    # required, unique: routing peer id
+      groups: ["ams-group-id"]  # required: distribution group ids
+                           # no asns / dns_names here: this exit routes the
+                           # top-level lists
+    - name: tur
+      peer_id: "tur-peer-id"
+      groups: ["tur-group-id"]
+      asns: [AS12345]      # an exit with asns and / or dns_names of its own
+      dns_names: []        # routes exactly those, nothing from the top level
+      metric: 9999         # optional per-exit overrides of netbird.route
+      masquerade: true
+  changes:                 # rules for every route change: creation, update
+                           # and deletion alike
     threads: 1             # changes are heavy on the management service,
                            # keep them (almost) sequential
-    timeout: 60            # per POST / DELETE request, seconds
+    timeout: 60            # per POST / PUT / DELETE request, seconds
     retry_sleep: 15        # pause between a failed request and the API
                            # probe + second attempt, seconds
     max_deferred: 5        # stop changing anything for this run after

@@ -3,7 +3,8 @@
 Sync networks announced by a set of ASNs (via RIPEstat) plus resolved DNS
 names into one of two targets:
 
-  netbird   - create / delete routes through the NetBird API
+  netbird   - create / update / delete routes through the NetBird API, for one
+              or more exits (routing peer + distribution groups)
   wireguard - keep a route file (one CIDR per line) in sync and add / delete
               kernel routes on the WireGuard interface
 
@@ -15,6 +16,7 @@ import bisect
 import json
 import logging
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -30,7 +32,7 @@ from netaddr import AddrFormatError, IPNetwork, IPSet, cidr_merge
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-__version__ = "2.0.0"
+__version__ = "3.0.0"
 
 APP_NAME = "asn-route-sync"
 TARGET_NETBIRD = "netbird"
@@ -42,6 +44,11 @@ RIPE_ANNOUNCED_URL = "https://stat.ripe.net/data/announced-prefixes/data.json"
 # description starts with it. Do NOT change it without migrating the existing
 # routes first - they would turn "foreign" and never be deleted again.
 NETBIRD_MARKER = "Managed by RIPE sync:"
+# The marker is followed by the exit the route belongs to: "... [ams] route to".
+# Routes created before exits existed carry no tag; they are attributed to the
+# exit that uses their routing peer.
+NETBIRD_EXIT_TAG = re.compile(r"\s*\[([^\]]+)\]")
+NETBIRD_EXIT_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,11}")
 NETBIRD_TIMEOUT = 30
 NETBIRD_NETWORK_ID_MAX_LENGTH = 40
 WG_FILE_HEADER = f"# Managed by {APP_NAME} - do not edit by hand"
@@ -52,8 +59,8 @@ CHANGE_DONE = "done"
 CHANGE_DEFERRED = "deferred"
 
 # outcomes of the API probe made between two attempts of a change
-PROBE_ROUTE_PRESENT = "present"
-PROBE_ROUTE_GONE = "gone"
+PROBE_APPLIED = "applied"      # the first attempt went through after all
+PROBE_PENDING = "pending"      # the API is alive, the change is still to be made
 PROBE_API_UNAVAILABLE = "unavailable"
 
 # HTTP 4xx answers that are worth a second attempt; every other 4xx means
@@ -92,8 +99,13 @@ class NetbirdChangesConfig:
 
 
 @dataclass(frozen=True)
-class NetbirdRouteConfig:
+class NetbirdExitConfig:
+    """One "routing peer + distribution groups" pair and what is routed through it."""
+    name: str
+    peer_id: str
     groups: Tuple[str, ...]
+    asns: Tuple[str, ...] = ()
+    dns_names: Tuple[str, ...] = ()
     metric: int = 9999
     masquerade: bool = True
 
@@ -102,8 +114,7 @@ class NetbirdRouteConfig:
 class NetbirdConfig:
     api_url: str
     token: str
-    peer_id: str
-    route: NetbirdRouteConfig
+    exits: Tuple[NetbirdExitConfig, ...]
     changes: NetbirdChangesConfig = field(default_factory=NetbirdChangesConfig)
 
 
@@ -117,6 +128,8 @@ class WireguardConfig:
 @dataclass(frozen=True)
 class Config:
     target: str
+    # default source lists: all of wireguard, and every netbird exit that
+    # has no list of its own
     asns: Tuple[str, ...] = ()
     dns_names: Tuple[str, ...] = ()
     exclude: Tuple[str, ...] = ()
@@ -128,7 +141,8 @@ class Config:
     wireguard: Optional[WireguardConfig] = None
 
 
-# every known key; a nested dict describes a sub-section
+# every known key; a nested dict describes a sub-section, a one-element list
+# describes a list of such sub-sections
 CONFIG_SCHEMA = {
     'target': None,
     'asns': None,
@@ -140,9 +154,12 @@ CONFIG_SCHEMA = {
     'netbird': {
         'api_url': None,
         'token': None,
-        'peer_id': None,
         'changes': {'threads': None, 'timeout': None, 'retry_sleep': None, 'max_deferred': None, 'pause': None},
-        'route': {'groups': None, 'metric': None, 'masquerade': None},
+        'route': {'metric': None, 'masquerade': None},
+        'exits': [{
+            'name': None, 'peer_id': None, 'groups': None, 'asns': None, 'dns_names': None,
+            'metric': None, 'masquerade': None,
+        }],
     },
     'wireguard': {'file': None, 'interface': None, 'apply_routes': None},
 }
@@ -186,7 +203,7 @@ def check_config_keys(mapping, schema, path=""):
     """
     Walks the raw config along CONFIG_SCHEMA: warns about every unknown key
     (typos and keys left at an outdated location are otherwise silently
-    ignored) and makes sure every section is a mapping.
+    ignored) and makes sure every section has the right shape.
     """
     for key, value in mapping.items():
         key_path = f"{path}{key}"
@@ -195,6 +212,12 @@ def check_config_keys(mapping, schema, path=""):
             continue
         sub_schema = schema[key]
         if sub_schema is None or value is None:
+            continue
+        if isinstance(sub_schema, list):
+            if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
+                raise SyncError(f"config: {key_path} must be a list of mappings")
+            for index, item in enumerate(value):
+                check_config_keys(item, sub_schema[0], f"{key_path}[{index}].")
             continue
         if not isinstance(value, dict):
             raise SyncError(f"config: {key_path} must be a mapping")
@@ -321,7 +344,39 @@ def _parse_ripe(raw):
     )
 
 
-def _parse_netbird(raw):
+def _parse_asns(mapping, path):
+    return tuple(sorted({normalize_asn(asn) for asn in _list(mapping, path, 'asns', None)}))
+
+
+def _parse_dns_names(mapping, path):
+    return tuple(str(name) for name in _list(mapping, path, 'dns_names', None))
+
+
+def _parse_exit(item, path, default_asns, default_dns_names, default_metric, default_masquerade):
+    name = _str(item, path, 'name')
+    if not NETBIRD_EXIT_NAME.fullmatch(name):
+        raise SyncError(f"config: {path}name '{name}' must be 1-12 characters of a-z, 0-9, '-' or '_', "
+                        "starting with a letter or a digit")
+    # an exit with its own source list routes exactly that; an exit without
+    # one routes the top-level lists
+    if 'asns' in item or 'dns_names' in item:
+        asns, dns_names = _parse_asns(item, path), _parse_dns_names(item, path)
+    else:
+        asns, dns_names = default_asns, default_dns_names
+    if not asns and not dns_names:
+        raise SyncError(f"config: exit '{name}' has nothing to route, set asns and / or dns_names")
+    return NetbirdExitConfig(
+        name=name,
+        peer_id=_str(item, path, 'peer_id'),
+        groups=tuple(str(group) for group in _list(item, path, 'groups')),
+        asns=asns,
+        dns_names=dns_names,
+        metric=_int(item, path, 'metric', default_metric),
+        masquerade=_bool(item, path, 'masquerade', default_masquerade),
+    )
+
+
+def _parse_netbird(raw, default_asns, default_dns_names):
     nb, path = _section(raw, 'netbird'), "netbird."
 
     changes, changes_path, defaults = _section(nb, 'changes'), "netbird.changes.", NetbirdChangesConfig()
@@ -334,19 +389,27 @@ def _parse_netbird(raw):
     )
 
     route, route_path = _section(nb, 'route'), "netbird.route."
-    route_cfg = NetbirdRouteConfig(
-        groups=tuple(str(group) for group in _list(route, route_path, 'groups')),
-        metric=_int(route, route_path, 'metric', NetbirdRouteConfig.metric),
-        masquerade=_bool(route, route_path, 'masquerade', NetbirdRouteConfig.masquerade),
-    )
+    default_metric = _int(route, route_path, 'metric', NetbirdExitConfig.metric)
+    default_masquerade = _bool(route, route_path, 'masquerade', NetbirdExitConfig.masquerade)
 
-    return NetbirdConfig(
-        api_url=_str(nb, path, 'api_url').rstrip('/'),
-        token=_str(nb, path, 'token'),
-        peer_id=_str(nb, path, 'peer_id'),
-        route=route_cfg,
-        changes=changes_cfg,
+    api_url = _str(nb, path, 'api_url').rstrip('/')
+    token = _str(nb, path, 'token')
+    if not nb.get('exits'):
+        raise SyncError("config: missing netbird.exits")
+    exits = tuple(
+        _parse_exit(item, f"netbird.exits[{index}].", default_asns, default_dns_names,
+                    default_metric, default_masquerade)
+        for index, item in enumerate(nb['exits'])
     )
+    for attribute, what in (('name', "name"), ('peer_id', "peer_id")):
+        values = [getattr(exit_cfg, attribute) for exit_cfg in exits]
+        repeated = sorted({value for value in values if values.count(value) > 1})
+        if repeated:
+            # two exits on one peer cannot both hold a route to the same
+            # network; merge them into one exit with both groups instead
+            raise SyncError(f"config: netbird.exits: {what} '{repeated[0]}' is used by more than one exit")
+
+    return NetbirdConfig(api_url=api_url, token=token, exits=exits, changes=changes_cfg)
 
 
 def _parse_wireguard(raw):
@@ -370,9 +433,11 @@ def parse_config(raw, target_override=None):
     if target not in TARGETS:
         raise SyncError("target must be 'netbird' or 'wireguard' (use --target or `target:` in config)")
 
-    asns = tuple(sorted({normalize_asn(asn) for asn in _list(raw, "", 'asns', None)}))
-    dns_names = tuple(str(name) for name in _list(raw, "", 'dns_names', None))
-    if not asns and not dns_names:
+    asns = _parse_asns(raw, "")
+    dns_names = _parse_dns_names(raw, "")
+    # netbird exits may bring their own lists, so the top-level ones are
+    # mandatory for wireguard only
+    if target == TARGET_WIREGUARD and not asns and not dns_names:
         raise SyncError("config: nothing to sync, set asns and / or dns_names")
 
     return Config(
@@ -383,7 +448,7 @@ def parse_config(raw, target_override=None):
         ipv4_only=_bool(raw, "", 'ipv4_only', Config.ipv4_only),
         min_fill=_parse_min_fill(raw),
         ripe=_parse_ripe(raw),
-        netbird=_parse_netbird(raw) if target == TARGET_NETBIRD else None,
+        netbird=_parse_netbird(raw, asns, dns_names) if target == TARGET_NETBIRD else None,
         wireguard=_parse_wireguard(raw) if target == TARGET_WIREGUARD else None,
     )
 # }}
@@ -464,11 +529,24 @@ def resolve_hostname(hostname):
     return ips
 
 
-def collect_raw(cfg):
-    """Returns [(source, IPNetwork), ...] for every configured ASN and DNS name."""
+@dataclass(frozen=True)
+class Prefixes:
+    """Everything that was fetched, kept per source so exits can pick subsets."""
+    by_asn: dict       # {"AS1": [IPNetwork, ...]}
+    by_dns_name: dict  # {"example.com": [IPNetwork, ...]}
+
+    def select(self, asns, dns_names):
+        """Returns [(source, IPNetwork), ...] for the given sources."""
+        raw = [(asn, net) for asn in asns for net in self.by_asn[asn]]
+        raw.extend((DNS_SOURCE, net) for name in dns_names for net in self.by_dns_name[name])
+        return raw
+
+
+def collect_prefixes(cfg, asns, dns_names):
+    """Fetches the prefixes of every given ASN and resolves every given DNS name, once."""
     session = make_session(cfg.ripe.threads)
     results, errors = run_parallel(
-        lambda asn: fetch_asn_prefixes(session, asn, cfg.ripe), cfg.asns, cfg.ripe.threads)
+        lambda asn: fetch_asn_prefixes(session, asn, cfg.ripe), asns, cfg.ripe.threads)
     if errors:
         # a partial prefix list would make the sync DELETE the routes of
         # every ASN that failed to load - abort instead
@@ -476,19 +554,21 @@ def collect_raw(cfg):
             log.error("ripe: error fetching prefixes for %s: %s", asn, e)
         raise SyncError("ripe: incomplete data, refusing to sync")
 
-    raw = []
+    def wanted(net):
+        return net.version == 4 or not cfg.ipv4_only
+
+    by_asn = {}
     for asn, prefixes in results:
         if prefixes:
             log.info("ripe: %s announces %d prefixes", asn, len(prefixes))
         else:
             log.warning("ripe: %s announces nothing - dead ASN? consider removing it from the config", asn)
-        raw.extend((asn, IPNetwork(prefix).cidr) for prefix in prefixes)
-    for hostname in cfg.dns_names:
-        raw.extend((DNS_SOURCE, IPNetwork(ip)) for ip in resolve_hostname(hostname))
-
-    if cfg.ipv4_only:
-        raw = [(source, net) for source, net in raw if net.version == 4]
-    return raw
+        by_asn[asn] = [net for net in (IPNetwork(prefix).cidr for prefix in prefixes) if wanted(net)]
+    by_dns_name = {
+        hostname: [net for net in (IPNetwork(ip) for ip in resolve_hostname(hostname)) if wanted(net)]
+        for hostname in dns_names
+    }
+    return Prefixes(by_asn=by_asn, by_dns_name=by_dns_name)
 
 
 def common_supernet(a, b):
@@ -532,18 +612,18 @@ def aggregate_lossy(networks, min_fill):
     return [net for net, _ in stack]
 
 
-def reduce_networks(networks, min_fill, excludes):
+def reduce_networks(networks, min_fill, excludes, label="prefixes"):
     """Exact merge -> optional lossy aggregation -> excludes. Returns a sorted, disjoint list."""
     merged = cidr_merge(networks)
-    log.info("prefixes: %d raw -> %d after exact merge", len(networks), len(merged))
+    log.info("%s: %d raw -> %d after exact merge", label, len(networks), len(merged))
 
     if min_fill is not None:
         merged = aggregate_lossy(merged, min_fill)
-        log.info("prefixes: %d after lossy aggregation (min_fill=%s)", len(merged), min_fill)
+        log.info("%s: %d after lossy aggregation (min_fill=%s)", label, len(merged), min_fill)
 
     if excludes:
         merged = (IPSet(merged) - excludes).iter_cidrs()
-        log.info("prefixes: %d after excludes", len(merged))
+        log.info("%s: %d after excludes", label, len(merged))
 
     return sorted(merged)
 
@@ -568,19 +648,100 @@ def attribute_sources(final, raw):
     return {str(net): sorted(found) for net, found in zip(final, sources)}
 
 
-def build_desired(cfg):
-    """Returns an ordered dict {prefix_str: [sources]} of networks that should be routed."""
-    raw = collect_raw(cfg)
-    final = reduce_networks([net for _, net in raw], cfg.min_fill, IPSet(cfg.exclude))
+def build_desired(cfg, raw, label="prefixes"):
+    """
+    Reduces [(source, IPNetwork), ...] to an ordered dict {prefix_str: [sources]}
+    of networks that should be routed.
+    """
+    final = reduce_networks([net for _, net in raw], cfg.min_fill, IPSet(cfg.exclude), label)
     if not final:
-        raise SyncError("prefixes: nothing to route, refusing to sync an empty list")
+        raise SyncError(f"{label}: nothing to route, refusing to sync an empty list")
+    log.info("%s: %d networks to route", label, len(final))
     return attribute_sources(final, raw)
+
+
+def build_desired_by_exit(cfg):
+    """
+    Returns {exit_name: {prefix_str: [sources]}}. Every source is fetched
+    once; merging, aggregation and excludes run per exit over its own
+    sources, so an aggregated network never drags another exit's prefixes in.
+    """
+    exits = cfg.netbird.exits
+    asns = sorted({asn for exit_cfg in exits for asn in exit_cfg.asns})
+    dns_names = sorted({name for exit_cfg in exits for name in exit_cfg.dns_names})
+    prefixes = collect_prefixes(cfg, asns, dns_names)
+    return {
+        exit_cfg.name: build_desired(cfg, prefixes.select(exit_cfg.asns, exit_cfg.dns_names),
+                                     f"prefixes[{exit_cfg.name}]")
+        for exit_cfg in exits
+    }
 # }}
 
 
 # netbird target {{
 def is_managed(route):
     return (route.get("description") or "").startswith(NETBIRD_MARKER)
+
+
+def route_exit_tag(route):
+    """Exit name from the description of a managed route, None for an untagged (legacy) one."""
+    match = NETBIRD_EXIT_TAG.match((route.get("description") or "")[len(NETBIRD_MARKER):])
+    return match.group(1) if match else None
+
+
+def route_groups(route):
+    """Distribution group ids of a route as a set."""
+    return {group["id"] if isinstance(group, dict) else group for group in route.get("groups") or []}
+
+
+def route_differences(route, exit_cfg):
+    """Names of the attributes in which an existing route differs from its exit's config."""
+    differences = []
+    if route.get("peer") != exit_cfg.peer_id:
+        differences.append("peer")
+    if route_groups(route) != set(exit_cfg.groups):
+        differences.append("groups")
+    if route.get("metric") != exit_cfg.metric:
+        differences.append("metric")
+    if bool(route.get("masquerade")) != exit_cfg.masquerade:
+        differences.append("masquerade")
+    return differences
+
+
+def route_description(prefix, sources, exit_cfg):
+    return f"{NETBIRD_MARKER} [{exit_cfg.name}] route to {prefix} for {','.join(sources) or 'unknown'}"
+
+
+def route_payload(prefix, sources, exit_cfg):
+    """Request body for creating one NetBird route."""
+    return {
+        "network": prefix,
+        "peer": exit_cfg.peer_id,
+        # NetBird joins routes that share network_id and network into one
+        # highly available route, so the id must differ between exits
+        "network_id": f"{exit_cfg.name}-{prefix.replace('/', '-')}"[:NETBIRD_NETWORK_ID_MAX_LENGTH],
+        "enabled": True,
+        "metric": exit_cfg.metric,
+        "groups": list(exit_cfg.groups),
+        "description": route_description(prefix, sources, exit_cfg),
+        "masquerade": exit_cfg.masquerade,
+    }
+
+
+def update_payload(route, prefix, sources, exit_cfg):
+    """
+    Request body for bringing an existing route in line with its exit. PUT
+    replaces the whole route, so everything the script does not manage is
+    carried over from the route as it is now.
+    """
+    payload = route_payload(prefix, sources, exit_cfg)
+    payload["network_id"] = route.get("network_id") or payload["network_id"]
+    payload["enabled"] = route.get("enabled", True)
+    payload["keep_route"] = bool(route.get("keep_route", False))
+    for key in ("access_control_groups", "skip_auto_apply"):
+        if route.get(key):
+            payload[key] = route[key]
+    return payload
 
 
 class NetbirdClient:
@@ -605,20 +766,11 @@ class NetbirdClient:
         response.raise_for_status()
         return response.json()
 
-    def try_create_route(self, payload):
-        """Single POST attempt. Returns None on success, the error otherwise."""
+    def _try_change(self, method, url, payload=None, missing_is_fine=False):
+        """Single attempt of a change. Returns None on success, the error otherwise."""
         try:
-            response = self._change_session.post(self._routes_url, json=payload, timeout=self._change_timeout)
-            response.raise_for_status()
-        except requests.RequestException as e:
-            return e
-        return None
-
-    def try_delete_route(self, route_id):
-        """Single DELETE attempt. Returns None on success, the error otherwise."""
-        try:
-            response = self._change_session.delete(f"{self._routes_url}/{route_id}", timeout=self._change_timeout)
-            if response.status_code == 404:
+            response = self._change_session.request(method, url, json=payload, timeout=self._change_timeout)
+            if missing_is_fine and response.status_code == 404:
                 # already gone, e.g. an earlier attempt timed out on the
                 # client side but was completed by the server
                 return None
@@ -627,47 +779,54 @@ class NetbirdClient:
             return e
         return None
 
+    def try_create_route(self, payload):
+        return self._try_change("POST", self._routes_url, payload)
+
+    def try_update_route(self, route_id, payload):
+        return self._try_change("PUT", f"{self._routes_url}/{route_id}", payload)
+
+    def try_delete_route(self, route_id):
+        return self._try_change("DELETE", f"{self._routes_url}/{route_id}", missing_is_fine=True)
+
+    def probe_routes(self):
+        """
+        API availability check after a failed POST: a route that was not
+        created has no id to fetch, so the whole list is read. Returns the
+        routes, or None when the API is unavailable.
+        """
+        try:
+            return self.list_routes()
+        except (requests.RequestException, ValueError) as e:
+            log.warning("netbird: API probe failed: %s", e)
+            return None
+
     def probe_route(self, route_id):
         """
-        Cheap API availability check after a failed DELETE: fetches the very
-        route that is being deleted. Besides "is the API alive" it also tells
-        whether the failed DELETE actually went through.
+        Cheap API availability check after a failed PUT / DELETE: fetches the
+        very route that is being changed. Returns (available, route); the
+        route is None when it does not exist.
         """
         try:
             response = self._session.get(f"{self._routes_url}/{route_id}", timeout=NETBIRD_TIMEOUT)
-        except requests.RequestException as e:
-            log.warning("netbird: API probe failed: %s", e)
-            return PROBE_API_UNAVAILABLE
-        if response.status_code == 404:
-            return PROBE_ROUTE_GONE
-        if response.ok:
-            return PROBE_ROUTE_PRESENT
-        log.warning("netbird: API probe returned HTTP %d", response.status_code)
-        return PROBE_API_UNAVAILABLE
-
-    def probe_network(self, prefix):
-        """
-        API availability check after a failed POST. A route that was not
-        created has no id to fetch, so the whole list is read and searched
-        for a managed route of this network: the failed POST may have been
-        completed by the server, and repeating it would leave a duplicate.
-        """
-        try:
-            routes = self.list_routes()
+            if response.status_code == 404:
+                return True, None
+            if response.ok:
+                return True, response.json()
         except (requests.RequestException, ValueError) as e:
             log.warning("netbird: API probe failed: %s", e)
-            return PROBE_API_UNAVAILABLE
-        for route in routes:
-            if route.get("network") and is_managed(route) and str(IPNetwork(route["network"]).cidr) == prefix:
-                return PROBE_ROUTE_PRESENT
-        return PROBE_ROUTE_GONE
+            return False, None
+        log.warning("netbird: API probe returned HTTP %d", response.status_code)
+        return False, None
 
 
 @dataclass(frozen=True)
 class NetbirdPlan:
-    to_create: list   # [prefix, ...]
-    obsolete: list    # [(prefix, route), ...] managed and no longer wanted
-    duplicates: list  # [(prefix, route), ...] second and further managed routes of a wanted network
+    to_create: list   # [(exit_cfg, prefix), ...]
+    to_update: list   # [(exit_cfg, prefix, route), ...] kept routes that differ from their exit
+    obsolete: list    # [(prefix, route), ...] managed, no longer wanted by their exit
+    orphans: list     # [(prefix, route), ...] managed, but no configured exit owns them
+    duplicates: list  # [(prefix, route), ...] second and further routes of one exit to one network
+    blocked: list     # [(exit_cfg, prefix, route), ...] wanted, but a foreign route holds the peer + network
     managed: list     # [(prefix, route), ...] every route owned by this script
     foreign: list     # [(prefix, route), ...] everything else, never touched
     unique_networks: int
@@ -676,57 +835,69 @@ class NetbirdPlan:
     def to_delete(self):
         """[(prefix, route, reason), ...]"""
         return ([(prefix, route, "obsolete") for prefix, route in self.obsolete]
+                + [(prefix, route, "orphan") for prefix, route in self.orphans]
                 + [(prefix, route, "duplicate") for prefix, route in self.duplicates])
 
 
-def plan_netbird(routes, desired):
+def plan_netbird(routes, exits, desired_by_exit):
     """
-    Pure diff between the routes returned by the API and the desired prefixes.
+    Pure diff between the routes returned by the API and what every exit
+    wants. A route is identified by (exit, network): the exit comes from the
+    tag in the description, or - for untagged routes created before exits
+    existed - from the routing peer.
 
-    Several routes may share one network (HA groups, leftovers of failed or
-    parallel runs), so all of them are kept instead of a {network: route} dict.
-    A wanted network that already has a route - even a foreign one - is not
-    created again.
+    Changing an exit's peer, groups, metric or masquerade therefore updates
+    its tagged routes in place. Untagged routes follow their peer: once no
+    exit uses it they are orphans, deleted and created anew.
     """
+    exits_by_name = {exit_cfg.name: exit_cfg for exit_cfg in exits}
+    exits_by_peer = {exit_cfg.peer_id: exit_cfg for exit_cfg in exits}
+
     existing = [
         (str(IPNetwork(route["network"]).cidr), route)
         for route in routes if route.get("network")
     ]
-    existing_networks = {prefix for prefix, _ in existing}
     managed = [(prefix, route) for prefix, route in existing if is_managed(route)]
     foreign = [(prefix, route) for prefix, route in existing if not is_managed(route)]
 
-    obsolete, duplicates, kept = [], [], set()
+    obsolete, orphans, duplicates, kept = [], [], [], {}
     for prefix, route in managed:
-        if prefix not in desired:
+        tag = route_exit_tag(route)
+        exit_cfg = exits_by_name.get(tag) if tag is not None else exits_by_peer.get(route.get("peer"))
+        if exit_cfg is None:
+            orphans.append((prefix, route))
+        elif prefix not in desired_by_exit[exit_cfg.name]:
             obsolete.append((prefix, route))
-        elif prefix in kept:
+        elif (exit_cfg.name, prefix) in kept:
             duplicates.append((prefix, route))
         else:
-            kept.add(prefix)
+            kept[(exit_cfg.name, prefix)] = route
+
+    # NetBird refuses a second route to the same network on the same peer
+    foreign_by_place = {(prefix, route.get("peer")): route for prefix, route in foreign}
+    to_create, to_update, blocked = [], [], []
+    for exit_cfg in exits:
+        for prefix in desired_by_exit[exit_cfg.name]:
+            route = kept.get((exit_cfg.name, prefix))
+            if route is not None:
+                if route_differences(route, exit_cfg):
+                    to_update.append((exit_cfg, prefix, route))
+            elif (prefix, exit_cfg.peer_id) in foreign_by_place:
+                blocked.append((exit_cfg, prefix, foreign_by_place[(prefix, exit_cfg.peer_id)]))
+            else:
+                to_create.append((exit_cfg, prefix))
 
     return NetbirdPlan(
-        to_create=[prefix for prefix in desired if prefix not in existing_networks],
+        to_create=to_create,
+        to_update=to_update,
         obsolete=obsolete,
+        orphans=orphans,
         duplicates=duplicates,
+        blocked=blocked,
         managed=managed,
         foreign=foreign,
-        unique_networks=len(existing_networks),
+        unique_networks=len({prefix for prefix, _ in existing}),
     )
-
-
-def route_payload(prefix, sources, nb):
-    """Request body for creating one NetBird route."""
-    return {
-        "network": prefix,
-        "peer": nb.peer_id,
-        "network_id": prefix.replace("/", "-")[:NETBIRD_NETWORK_ID_MAX_LENGTH],
-        "enabled": True,
-        "metric": nb.route.metric,
-        "groups": list(nb.route.groups),
-        "description": f"{NETBIRD_MARKER} route to {prefix} for {','.join(sources) or 'unknown'}",
-        "masquerade": nb.route.masquerade,
-    }
 
 
 def is_permanent_error(error):
@@ -741,10 +912,10 @@ def is_permanent_error(error):
 
 class RouteChanger:
     """
-    Applies route changes - creations and deletions - one by one under the
-    same rules (`netbird.changes`): attempt -> sleep -> API probe -> second
-    attempt; a change that still cannot be applied is deferred to the next
-    run, where the diff finds it again. Safe to call from several threads.
+    Applies route changes - creations, updates and deletions - one by one
+    under the same rules (`netbird.changes`): attempt -> sleep -> API probe ->
+    second attempt; a change that still cannot be applied is deferred to the
+    next run, where the diff finds it again. Safe to call from several threads.
 
     A request the API has refused for good (HTTP 4xx) is not retried and not
     deferred: it is raised, so the run is reported as failed.
@@ -764,35 +935,61 @@ class RouteChanger:
         self._deferred = 0
 
     def create(self, item):
-        """item is (prefix, payload). Returns CHANGE_DONE or CHANGE_DEFERRED."""
-        prefix, payload = item
-        return self._change(
-            action="creating",
-            what=f"route {prefix}",
-            attempt=lambda: self._client.try_create_route(payload),
-            probe=lambda: self._client.probe_network(prefix),
-            applied_when=PROBE_ROUTE_PRESENT,
-        )
+        """item is (exit_cfg, prefix, payload). Returns CHANGE_DONE or CHANGE_DEFERRED."""
+        exit_cfg, prefix, payload = item
+
+        def probe():
+            # the failed POST may have been completed by the server, and
+            # repeating it would leave a duplicate
+            routes = self._client.probe_routes()
+            if routes is None:
+                return PROBE_API_UNAVAILABLE
+            for route in routes:
+                if (route.get("network") and is_managed(route) and route_exit_tag(route) == exit_cfg.name
+                        and str(IPNetwork(route["network"]).cidr) == prefix):
+                    return PROBE_APPLIED
+            return PROBE_PENDING
+
+        return self._change("creating", f"route [{exit_cfg.name}] {prefix}",
+                            lambda: self._client.try_create_route(payload), probe)
+
+    def update(self, item):
+        """item is (exit_cfg, prefix, route, payload). Returns CHANGE_DONE or CHANGE_DEFERRED."""
+        exit_cfg, prefix, route, payload = item
+        route_id = route['id']
+
+        def probe():
+            available, current = self._client.probe_route(route_id)
+            if not available:
+                return PROBE_API_UNAVAILABLE
+            if current is not None and not route_differences(current, exit_cfg):
+                return PROBE_APPLIED
+            return PROBE_PENDING
+
+        what = f"route [{exit_cfg.name}] {prefix} ({route_id}): {', '.join(route_differences(route, exit_cfg))}"
+        return self._change("updating", what, lambda: self._client.try_update_route(route_id, payload), probe)
 
     def delete(self, item):
         """item is (prefix, route, reason). Returns CHANGE_DONE or CHANGE_DEFERRED."""
         prefix, route, reason = item
         route_id = route['id']
-        return self._change(
-            action="deleting",
-            what=f"{reason} route {prefix} ({route_id})",
-            attempt=lambda: self._client.try_delete_route(route_id),
-            probe=lambda: self._client.probe_route(route_id),
-            applied_when=PROBE_ROUTE_GONE,
-        )
 
-    def _change(self, action, what, attempt, probe, applied_when):
+        def probe():
+            available, current = self._client.probe_route(route_id)
+            if not available:
+                return PROBE_API_UNAVAILABLE
+            return PROBE_APPLIED if current is None else PROBE_PENDING
+
+        return self._change("deleting", f"{reason} route {prefix} ({route_id})",
+                            lambda: self._client.try_delete_route(route_id), probe)
+
+    def _change(self, action, what, attempt, probe):
         if self._stop.is_set():
             return CHANGE_DEFERRED
         log.info("netbird: %s %s", action, what)
         if self._dry_run:
             return CHANGE_DONE
-        outcome = self._attempt_with_retry(action, what, attempt, probe, applied_when)
+        outcome = self._attempt_with_retry(action, what, attempt, probe)
         # no point in pausing once changes are stopped: whatever is left in
         # the queue is skipped without touching the API
         if self._cfg.pause and not self._stop.is_set():
@@ -800,7 +997,7 @@ class RouteChanger:
             self._sleep(self._cfg.pause)
         return outcome
 
-    def _attempt_with_retry(self, action, what, attempt, probe, applied_when):
+    def _attempt_with_retry(self, action, what, attempt, probe):
         error = attempt()
         if error is None:
             return CHANGE_DONE
@@ -813,7 +1010,7 @@ class RouteChanger:
             # another thread has found the API unusable in the meantime
             return CHANGE_DEFERRED
         state = probe()
-        if state == applied_when:
+        if state == PROBE_APPLIED:
             log.info("netbird: %s %s: the first attempt went through", action, what)
             return CHANGE_DONE
         if state == PROBE_API_UNAVAILABLE:
@@ -838,44 +1035,61 @@ class RouteChanger:
         return CHANGE_DEFERRED
 
 
-def sync_netbird(nb, desired, dry_run, client=None, sleep=None):
+def sync_netbird(nb, desired_by_exit, dry_run, client=None, sleep=None):
     """Returns the number of failed API operations."""
     client = client or NetbirdClient(nb)
 
-    plan = plan_netbird(client.list_routes(), desired)
+    plan = plan_netbird(client.list_routes(), nb.exits, desired_by_exit)
     log.info("netbird: %d existing routes: %d managed by this script, %d foreign, %d unique networks",
              len(plan.managed) + len(plan.foreign), len(plan.managed), len(plan.foreign), plan.unique_networks)
     for prefix, route in plan.foreign[:5]:
         # foreign routes are never touched; show a few so leftovers of an
         # older script version (different description) are easy to recognise
         log.info("netbird: foreign route sample: %s | %r", prefix, route.get("description"))
+    if plan.orphans:
+        peers = sorted({str(route.get("peer")) for _, route in plan.orphans})
+        log.warning("netbird: %d managed routes belong to no configured exit (routing peers: %s) "
+                    "and are going to be deleted", len(plan.orphans), ", ".join(peers))
+    for exit_cfg, prefix, route in plan.blocked[:5]:
+        log.warning("netbird: route [%s] %s is not created: foreign route %s already serves it on the same peer",
+                    exit_cfg.name, prefix, route.get("id"))
     to_delete = plan.to_delete
-    log.info("netbird: %d to create, %d obsolete + %d duplicate to delete",
-             len(plan.to_create), len(plan.obsolete), len(plan.duplicates))
+    log.info("netbird: %d to create, %d to update, %d obsolete + %d orphan + %d duplicate to delete, "
+             "%d blocked by foreign routes",
+             len(plan.to_create), len(plan.to_update), len(plan.obsolete), len(plan.orphans),
+             len(plan.duplicates), len(plan.blocked))
 
-    # one changer for both phases: the deferred counter and the "API is
-    # unusable" stop flag are shared, so deletions are not attempted against
-    # an API that creations have just found dead
+    # one changer for all phases: the deferred counter and the "API is
+    # unusable" stop flag are shared, so nothing else is attempted against
+    # an API that an earlier phase has just found dead
     changer = RouteChanger(client, nb.changes, dry_run, sleep=sleep)
+    failures = 0
 
-    to_create = [(prefix, route_payload(prefix, desired[prefix], nb)) for prefix in plan.to_create]
-    create_results, create_errors = run_parallel(changer.create, to_create, nb.changes.threads)
-    for (prefix, _), e in create_errors:
-        log.error("netbird: error creating route %s: %s", prefix, e)
-    if to_create:
-        log.info("netbird: %d routes created, %d deferred to the next run, %d errors",
-                 create_results.count(CHANGE_DONE), create_results.count(CHANGE_DEFERRED), len(create_errors))
+    def run_phase(name, apply, items, describe):
+        nonlocal failures
+        results, errors = run_parallel(apply, items, nb.changes.threads)
+        for item, e in errors:
+            log.error("netbird: error %s route %s: %s", name[0], describe(item), e)
+        if items:
+            log.info("netbird: %d routes %s, %d deferred to the next run, %d errors",
+                     results.count(CHANGE_DONE), name[1], results.count(CHANGE_DEFERRED), len(errors))
+        failures += len(errors)
 
-    delete_results, delete_errors = run_parallel(changer.delete, to_delete, nb.changes.threads)
-    for (prefix, route, _), e in delete_errors:
-        log.error("netbird: error deleting route %s (%s): %s", prefix, route['id'], e)
-    if to_delete:
-        log.info("netbird: %d routes deleted, %d deferred to the next run, %d errors",
-                 delete_results.count(CHANGE_DONE), delete_results.count(CHANGE_DEFERRED), len(delete_errors))
+    run_phase(("creating", "created"), changer.create,
+              [(exit_cfg, prefix, route_payload(prefix, desired_by_exit[exit_cfg.name][prefix], exit_cfg))
+               for exit_cfg, prefix in plan.to_create],
+              lambda item: f"[{item[0].name}] {item[1]}")
+    run_phase(("updating", "updated"), changer.update,
+              [(exit_cfg, prefix, route,
+                update_payload(route, prefix, desired_by_exit[exit_cfg.name][prefix], exit_cfg))
+               for exit_cfg, prefix, route in plan.to_update],
+              lambda item: f"[{item[0].name}] {item[1]} ({item[2]['id']})")
+    run_phase(("deleting", "deleted"), changer.delete, to_delete,
+              lambda item: f"{item[0]} ({item[1]['id']})")
 
     # deferred changes are not failures: the next run finds them in the diff
     # again and retries on its own
-    return len(create_errors) + len(delete_errors)
+    return failures
 # }}
 
 
@@ -1005,12 +1219,11 @@ def main(argv=None):
     try:
         cfg = parse_config(load_config_file(args.config), args.target)
 
-        desired = build_desired(cfg)
-        log.info("prefixes: %d networks to route", len(desired))
-
         if cfg.target == TARGET_NETBIRD:
-            failures = sync_netbird(cfg.netbird, desired, args.dry_run)
+            failures = sync_netbird(cfg.netbird, build_desired_by_exit(cfg), args.dry_run)
         else:
+            prefixes = collect_prefixes(cfg, cfg.asns, cfg.dns_names)
+            desired = build_desired(cfg, prefixes.select(cfg.asns, cfg.dns_names))
             failures = sync_wireguard(cfg.wireguard, desired, args.dry_run)
     except (SyncError, requests.RequestException) as e:
         log.error("%s", e)
