@@ -161,6 +161,30 @@ class RouteExitTagTest(unittest.TestCase):
         self.assertIsNone(ars.route_exit_tag(route))
 
 
+class DescribeRouteTest(unittest.TestCase):
+    def test_with_description(self):
+        route = {"id": "r1", "peer": "p1", "network_id": "tur-exit", "description": "Turkey exit node"}
+        self.assertEqual(ars.describe_route("0.0.0.0/0", route),
+                         "0.0.0.0/0 | id=r1 peer=p1 network_id=tur-exit | 'Turkey exit node'")
+
+    def test_without_description(self):
+        for description in ("", None):
+            route = {"id": "r1", "peer": "p1", "network_id": "exit", "description": description}
+            self.assertEqual(ars.describe_route("0.0.0.0/0", route), "0.0.0.0/0 | id=r1 peer=p1 network_id=exit")
+
+    def test_routes_with_the_same_network_are_told_apart(self):
+        first = ars.describe_route("0.0.0.0/0", {"id": "r1", "peer": "p1", "network_id": "exit-1", "description": ""})
+        second = ars.describe_route("0.0.0.0/0", {"id": "r2", "peer": "p2", "network_id": "exit-2", "description": ""})
+        self.assertNotEqual(first, second)
+
+    def test_peer_groups_instead_of_a_peer(self):
+        route = {"id": "r1", "peer_groups": ["g1", "g2"], "network_id": "ha"}
+        self.assertEqual(ars.describe_route("10.0.0.0/8", route), "10.0.0.0/8 | id=r1 peer_groups=g1,g2 network_id=ha")
+
+    def test_missing_fields(self):
+        self.assertEqual(ars.describe_route("10.0.0.0/8", {}), "10.0.0.0/8 | id=- peer=- network_id=-")
+
+
 class RouteDifferencesTest(unittest.TestCase):
     def test_in_line(self):
         self.assertEqual(ars.route_differences(exit_route("r", "10.0.0.0/24"), AMS), [])

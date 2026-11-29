@@ -32,7 +32,7 @@ from netaddr import AddrFormatError, IPNetwork, IPSet, cidr_merge
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-__version__ = "3.1.0"
+__version__ = "3.1.1"
 
 APP_NAME = "asn-route-sync"
 TARGET_NETBIRD = "netbird"
@@ -689,6 +689,23 @@ def route_exit_tag(route):
     return match.group(1) if match else None
 
 
+def describe_route(prefix, route):
+    """
+    One-line summary of a route for the log. Network and description alone
+    do not tell routes apart (several exit nodes are all "0.0.0.0/0" with no
+    description), so id, routing peer and network_id are always shown.
+    """
+    if route.get("peer"):
+        via = f"peer={route['peer']}"
+    elif route.get("peer_groups"):
+        via = f"peer_groups={','.join(route['peer_groups'])}"
+    else:
+        via = "peer=-"
+    text = f"{prefix} | id={route.get('id') or '-'} {via} network_id={route.get('network_id') or '-'}"
+    description = route.get("description")
+    return f"{text} | {description!r}" if description else text
+
+
 def route_groups(route):
     """Distribution group ids of a route as a set."""
     return {group["id"] if isinstance(group, dict) else group for group in route.get("groups") or []}
@@ -1045,7 +1062,7 @@ def sync_netbird(nb, desired_by_exit, dry_run, client=None, sleep=None):
     for prefix, route in plan.foreign[:5]:
         # foreign routes are never touched; show a few so leftovers of an
         # older script version (different description) are easy to recognise
-        log.info("netbird: foreign route sample: %s | %r", prefix, route.get("description"))
+        log.info("netbird: foreign route sample: %s", describe_route(prefix, route))
     if plan.orphans:
         peers = sorted({str(route.get("peer")) for _, route in plan.orphans})
         log.warning("netbird: %d managed routes belong to no configured exit (routing peers: %s) "
